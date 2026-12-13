@@ -1,0 +1,525 @@
+///{ Authoritative closed error/exit-class contract, typed event stream, closed auth realms,
+     pre-wire realm validator, and secret redaction for Fidelity.CloudEdge (Fidelity.CloudEdge #1).
+     Pure Zone A: zero OS/FFI/Console dependencies, zero exceptions, zero fallbacks.
+}///
+module Fidelity.CloudEdge.Contracts
+
+open Fidelity.Data.SpanScanner
+open Farscape.OpenApi.Types
+
+// -------------------------------------------------------------------------
+// 1. Canonical Closed Exit-Class Contract (0..7)
+// -------------------------------------------------------------------------
+
+let literal EXIT_OK              = 0
+let literal EXIT_API_ERROR       = 1
+let literal EXIT_USAGE_ERROR     = 2
+let literal EXIT_AUTH_ERROR      = 3
+let literal EXIT_NOT_FOUND       = 4
+let literal EXIT_RATE_LIMITED    = 5
+let literal EXIT_TRANSPORT_ERROR = 6
+let literal EXIT_PARTIAL_FAILURE = 7
+
+prove cloudedge_exit_classes_closed =
+    ensure (
+        EXIT_OK = 0 &&
+        EXIT_API_ERROR = 1 &&
+        EXIT_USAGE_ERROR = 2 &&
+        EXIT_AUTH_ERROR = 3 &&
+        EXIT_NOT_FOUND = 4 &&
+        EXIT_RATE_LIMITED = 5 &&
+        EXIT_TRANSPORT_ERROR = 6 &&
+        EXIT_PARTIAL_FAILURE = 7 &&
+        EXIT_OK <> EXIT_API_ERROR &&
+        EXIT_API_ERROR <> EXIT_USAGE_ERROR &&
+        EXIT_USAGE_ERROR <> EXIT_AUTH_ERROR &&
+        EXIT_AUTH_ERROR <> EXIT_NOT_FOUND &&
+        EXIT_NOT_FOUND <> EXIT_RATE_LIMITED &&
+        EXIT_RATE_LIMITED <> EXIT_TRANSPORT_ERROR &&
+        EXIT_TRANSPORT_ERROR <> EXIT_PARTIAL_FAILURE
+    )
+
+type CloudEdgeExitClass =
+    | ExitOk
+    | ExitApiError
+    | ExitUsageError
+    | ExitAuthError
+    | ExitNotFound
+    | ExitRateLimited
+    | ExitTransportError
+    | ExitPartialFailure
+
+let exitClassToCode (c: CloudEdgeExitClass) : int =
+    ensure (fun r -> r >= 0 && r <= 7)
+    match c with
+    | ExitOk -> EXIT_OK
+    | ExitApiError -> EXIT_API_ERROR
+    | ExitUsageError -> EXIT_USAGE_ERROR
+    | ExitAuthError -> EXIT_AUTH_ERROR
+    | ExitNotFound -> EXIT_NOT_FOUND
+    | ExitRateLimited -> EXIT_RATE_LIMITED
+    | ExitTransportError -> EXIT_TRANSPORT_ERROR
+    | ExitPartialFailure -> EXIT_PARTIAL_FAILURE
+
+let exitClassName (c: CloudEdgeExitClass) : string =
+    match c with
+    | ExitOk -> "OK"
+    | ExitApiError -> "API_ERROR"
+    | ExitUsageError -> "USAGE_ERROR"
+    | ExitAuthError -> "AUTH_ERROR"
+    | ExitNotFound -> "NOT_FOUND"
+    | ExitRateLimited -> "RATE_LIMITED"
+    | ExitTransportError -> "TRANSPORT_ERROR"
+    | ExitPartialFailure -> "PARTIAL_FAILURE"
+
+type CloudEdgeError = {
+    ExitClass: CloudEdgeExitClass
+    Code: string
+    Message: string
+    HttpStatus: int
+    RetryAfterSeconds: int
+    Detail: string
+}
+
+let mkCloudEdgeError (cls: CloudEdgeExitClass) (code: string) (msg: string) : CloudEdgeError =
+    {
+        ExitClass = cls
+        Code = code
+        Message = msg
+        HttpStatus = 0
+        RetryAfterSeconds = 0
+        Detail = ""
+    }
+
+let mkCloudEdgeHttpError (cls: CloudEdgeExitClass) (code: string) (msg: string) (httpStatus: int) (retryAfter: int) (detail: string) : CloudEdgeError =
+    {
+        ExitClass = cls
+        Code = code
+        Message = msg
+        HttpStatus = httpStatus
+        RetryAfterSeconds = retryAfter
+        Detail = detail
+    }
+
+// -------------------------------------------------------------------------
+// 2. Closed Auth Realms & Pre-Wire Realm Binding
+// -------------------------------------------------------------------------
+
+type CloudEdgeAuthRealm =
+    | RealmApiToken
+    | RealmPagesUploadJwt
+    | RealmWorkersAssetsJwt
+    | RealmR2SigV4
+
+type CredentialMaterial =
+    | CredApiToken of string
+    | CredPagesUploadJwt of string
+    | CredWorkersAssetsJwt of string
+    | CredR2SigV4 of string * string * string
+
+let authRealmFromOpcatTag (tag: int) : Result<CloudEdgeAuthRealm, CloudEdgeError> =
+    if tag = REALM_API_TOKEN then Ok RealmApiToken
+    elif tag = REALM_PAGES_UPLOAD_JWT then Ok RealmPagesUploadJwt
+    elif tag = REALM_WORKERS_ASSETS_JWT then Ok RealmWorkersAssetsJwt
+    elif tag = REALM_R2_SIGV4 then Ok RealmR2SigV4
+    else Error (mkCloudEdgeError ExitAuthError "REALM_INVALID_TAG" $"Invalid .opcat auth realm tag: {tag}")
+
+let authRealmToOpcatTag (r: CloudEdgeAuthRealm) : int =
+    match r with
+    | RealmApiToken -> REALM_API_TOKEN
+    | RealmPagesUploadJwt -> REALM_PAGES_UPLOAD_JWT
+    | RealmWorkersAssetsJwt -> REALM_WORKERS_ASSETS_JWT
+    | RealmR2SigV4 -> REALM_R2_SIGV4
+
+let authRealmName (r: CloudEdgeAuthRealm) : string =
+    match r with
+    | RealmApiToken -> "ApiToken"
+    | RealmPagesUploadJwt -> "PagesUploadJwt"
+    | RealmWorkersAssetsJwt -> "WorkersAssetsJwt"
+    | RealmR2SigV4 -> "R2SigV4"
+
+let credentialRealm (cred: CredentialMaterial) : CloudEdgeAuthRealm =
+    match cred with
+    | CredApiToken _ -> RealmApiToken
+    | CredPagesUploadJwt _ -> RealmPagesUploadJwt
+    | CredWorkersAssetsJwt _ -> RealmWorkersAssetsJwt
+    | CredR2SigV4 (_, _, _) -> RealmR2SigV4
+
+let credentialSecrets (cred: CredentialMaterial) : string array =
+    match cred with
+    | CredApiToken tok ->
+        if tok.Length > 0 then [ tok ] else Array.create 0 ""
+    | CredPagesUploadJwt jwt ->
+        if jwt.Length > 0 then [ jwt ] else Array.create 0 ""
+    | CredWorkersAssetsJwt jwt ->
+        if jwt.Length > 0 then [ jwt ] else Array.create 0 ""
+    | CredR2SigV4 (ak, sk, _) ->
+        if ak.Length > 0 && sk.Length > 0 then [ sk; ak ]
+        elif sk.Length > 0 then [ sk ]
+        elif ak.Length > 0 then [ ak ]
+        else Array.create 0 ""
+
+/// Pre-wire realm validator: fails closed with EXIT_AUTH_ERROR (3) before any byte is serialized or sent.
+let validateCredentialRealm (expected: CloudEdgeAuthRealm) (cred: CredentialMaterial) (opId: string) : Result<unit, CloudEdgeError> =
+    let actual = credentialRealm cred
+    if authRealmToOpcatTag expected <> authRealmToOpcatTag actual then
+        Error (mkCloudEdgeError
+            ExitAuthError
+            "AUTH_REALM_MISMATCH"
+            $"Auth realm mismatch for operation '{opId}': operation requires {authRealmName expected}, but supplied credential is {authRealmName actual}")
+    else
+        match cred with
+        | CredApiToken tok ->
+            if tok.Length = 0 then Error (mkCloudEdgeError ExitAuthError "AUTH_EMPTY_TOKEN" $"Empty ApiToken credential for operation '{opId}'")
+            else Ok ()
+        | CredPagesUploadJwt jwt ->
+            if jwt.Length = 0 then Error (mkCloudEdgeError ExitAuthError "AUTH_EMPTY_JWT" $"Empty PagesUploadJwt credential for operation '{opId}'")
+            else Ok ()
+        | CredWorkersAssetsJwt jwt ->
+            if jwt.Length = 0 then Error (mkCloudEdgeError ExitAuthError "AUTH_EMPTY_JWT" $"Empty WorkersAssetsJwt credential for operation '{opId}'")
+            else Ok ()
+        | CredR2SigV4 (ak, sk, _) ->
+            if ak.Length = 0 || sk.Length = 0 then
+                Error (mkCloudEdgeError ExitAuthError "AUTH_EMPTY_R2_CREDS" $"Empty R2SigV4 access/secret key for operation '{opId}'")
+            else Ok ()
+
+/// Canonical base endpoint bound strictly per realm (accountId used for R2 S3 endpoint).
+type BaseEndpoint = {
+    UseTls: bool
+    Host: string
+    Port: int
+    BasePath: string
+}
+
+let ceIsValidDnsLabel (s: string) : bool =
+    if s.Length = 0 || s.Length > 63 then false
+    else
+        let bs = fdStrToBytes s
+        let firstB = bs.[0]
+        let lastB = bs.[bs.Length - 1]
+        let isAlnum (b: int) : bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if not (isAlnum firstB) || not (isAlnum lastB) then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while ok && i < bs.Length do
+                let b = bs.[i]
+                if not (isAlnum b || b = 45) then ok <- false
+                i <- i + 1
+            ok
+
+let ceIsValidHostName (host: string) : bool =
+    if host.Length = 0 || host.Length > 253 then false
+    else
+        let bs = fdStrToBytes host
+        if bs.[0] = 46 || bs.[bs.Length - 1] = 46 then false
+        else
+            let mutable ok = true
+            let mutable pos = 0
+            while ok && pos < bs.Length do
+                let start = pos
+                while pos < bs.Length && bs.[pos] <> 46 do pos <- pos + 1
+                let label = fdSliceToStr bs start (pos - start)
+                if not (ceIsValidDnsLabel label) then ok <- false
+                pos <- pos + 1
+            ok
+
+let canonicalEndpointForRealm (realm: CloudEdgeAuthRealm) (accountId: string) : Result<BaseEndpoint, CloudEdgeError> =
+    match realm with
+    | RealmApiToken ->
+        Ok { UseTls = true; Host = "api.cloudflare.com"; Port = 443; BasePath = "/client/v4" }
+    | RealmPagesUploadJwt ->
+        Ok { UseTls = true; Host = "api.cloudflare.com"; Port = 443; BasePath = "/client/v4" }
+    | RealmWorkersAssetsJwt ->
+        Ok { UseTls = true; Host = "api.cloudflare.com"; Port = 443; BasePath = "/client/v4" }
+    | RealmR2SigV4 ->
+        if not (ceIsValidDnsLabel accountId) then
+            Error (mkCloudEdgeError ExitUsageError "R2_ACCOUNT_ID_INVALID" $"R2SigV4 endpoint requires a valid DNS-label account_id (got '{accountId}')")
+        else
+            Ok { UseTls = true; Host = $"{oaToLowerAscii accountId}.r2.cloudflarestorage.com"; Port = 443; BasePath = "" }
+
+let ceIsLoopbackHost (host: string) : bool =
+    let h = oaToLowerAscii host
+    h = "localhost" || h = "127.0.0.1"
+
+let ceHostEndsWith (host: string) (suffix: string) : bool =
+    let h = oaToLowerAscii host
+    let s = oaToLowerAscii suffix
+    if h.Length <= s.Length then false
+    else
+        let hb = fdStrToBytes h
+        let sb = fdStrToBytes s
+        let start = hb.Length - sb.Length
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < sb.Length do
+            if hb.[start + i] <> sb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let ceIsValidR2HostForAccount (host: string) (accountId: string) : bool =
+    let hLo = oaToLowerAscii host
+    let suffix = ".r2.cloudflarestorage.com"
+    if not (ceHostEndsWith hLo suffix) then false
+    else
+        let hb = fdStrToBytes hLo
+        let labelLen = hb.Length - suffix.Length
+        let label = fdSliceToStr hb 0 labelLen
+        if not (ceIsValidDnsLabel label) then false
+        elif accountId.Length > 0 then label = oaToLowerAscii accountId
+        else true
+
+/// Enforce that credentials are NEVER sent over cleartext HTTP to a non-loopback host,
+/// and NEVER sent to an arbitrary third-party host outside the realm's trusted Cloudflare domain or loopback.
+let validateEndpointForRealm (realm: CloudEdgeAuthRealm) (accountId: string) (ep: BaseEndpoint) : Result<unit, CloudEdgeError> =
+    if not (ceIsValidHostName ep.Host) then
+        Error (mkCloudEdgeError ExitUsageError "INVALID_ENDPOINT_HOST" $"Invalid endpoint hostname '{ep.Host}'")
+    else
+        let isLoopback = ceIsLoopbackHost ep.Host
+        if not ep.UseTls && not isLoopback then
+            Error (mkCloudEdgeError ExitAuthError "INSECURE_CLEARTEXT_ENDPOINT" $"Refusing to send credentials over cleartext HTTP to non-loopback host '{ep.Host}'")
+        elif isLoopback then
+            Ok ()
+        else
+            let hLo = oaToLowerAscii ep.Host
+            match realm with
+            | RealmApiToken | RealmPagesUploadJwt | RealmWorkersAssetsJwt ->
+                if hLo = "api.cloudflare.com" then Ok ()
+                else Error (mkCloudEdgeError ExitAuthError "UNTRUSTED_CREDENTIAL_ENDPOINT" $"Refusing to send {authRealmName realm} credential to untrusted host '{ep.Host}' (expected api.cloudflare.com or loopback)")
+            | RealmR2SigV4 ->
+                if ceIsValidR2HostForAccount hLo accountId then Ok ()
+                else Error (mkCloudEdgeError ExitAuthError "UNTRUSTED_CREDENTIAL_ENDPOINT" $"Refusing to send R2SigV4 credential to untrusted/mismatched host '{ep.Host}'")
+
+/// Parse an explicit endpoint URL (`https://host[:port][/basepath]` or loopback `http://127.0.0.1[:port][/basepath]`).
+/// Rejects malformed URLs fail-closed with EXIT_USAGE_ERROR (2) and non-loopback `http://` with EXIT_AUTH_ERROR (3).
+let parseEndpointUrl (rawUrl: string) : Result<BaseEndpoint, CloudEdgeError> =
+    let bs = fdStrToBytes rawUrl
+    let n = bs.Length
+    let mutable useTls = true
+    let mutable pos = 0
+    let mutable schemeOk = false
+    if fdStartsWithStr bs 0 n "https://" then
+        useTls <- true; pos <- 8; schemeOk <- true
+    elif fdStartsWithStr bs 0 n "http://" then
+        useTls <- false; pos <- 7; schemeOk <- true
+    if not schemeOk || pos >= n then
+        Error (mkCloudEdgeError ExitUsageError "INVALID_ENDPOINT_URL" $"Endpoint URL must start with https:// or http:// (got '{rawUrl}')")
+    else
+        let mutable slashPos = n
+        let mutable i = pos
+        while i < n && slashPos = n do
+            if bs.[i] = 47 then slashPos <- i
+            i <- i + 1
+        let authStart = pos
+        let authEnd = slashPos
+        let mutable colonPos = -1
+        let mutable j = authStart
+        while j < authEnd do
+            if bs.[j] = 58 then colonPos <- j
+            j <- j + 1
+        let hostEnd = if colonPos >= 0 then colonPos else authEnd
+        let host = fdSliceToStr bs authStart (hostEnd - authStart)
+        let mutable port = if useTls then 443 else 80
+        let mutable portOk = ceIsValidHostName host
+        if portOk && colonPos >= 0 then
+            let pLen = authEnd - (colonPos + 1)
+            if pLen <= 0 then portOk <- false
+            else
+                let outV : int array = Array.zeroCreate 1
+                if fdTryParseInt64Slice bs (colonPos + 1) pLen outV = 0 then portOk <- false
+                elif outV.[0] <= 0 || outV.[0] > 65535 then portOk <- false
+                else port <- outV.[0]
+        if not portOk then
+            Error (mkCloudEdgeError ExitUsageError "INVALID_ENDPOINT_URL" $"Invalid host or port in endpoint URL '{rawUrl}'")
+        elif not useTls && not (ceIsLoopbackHost host) then
+            Error (mkCloudEdgeError ExitAuthError "INSECURE_CLEARTEXT_ENDPOINT" $"Refusing cleartext http:// endpoint for non-loopback host '{host}'")
+        else
+            let mutable basePath = if slashPos < n then fdSliceToStr bs slashPos (n - slashPos) else ""
+            let bpCheck = fdStrToBytes basePath
+            let mutable bpSafe = true
+            let mutable bpi = 0
+            while bpSafe && bpi < bpCheck.Length do
+                if bpCheck.[bpi] <= 32 || bpCheck.[bpi] >= 127 then bpSafe <- false
+                bpi <- bpi + 1
+            if not bpSafe then
+                Error (mkCloudEdgeError ExitUsageError "INVALID_ENDPOINT_URL" $"Endpoint base path contains forbidden whitespace or control characters in '{rawUrl}'")
+            else
+                if basePath = "/" then basePath <- ""
+                elif basePath.Length > 1 && int basePath.[basePath.Length - 1] = 47 then
+                    basePath <- fdSliceToStr bpCheck 0 (bpCheck.Length - 1)
+                Ok { UseTls = useTls; Host = host; Port = port; BasePath = basePath }
+
+// -------------------------------------------------------------------------
+// 3. Typed Event Stream (Zero Console Output in Library)
+// -------------------------------------------------------------------------
+
+type PageInfoData = {
+    Page: int
+    PerPage: int
+    TotalPages: int
+    Count: int
+    TotalCount: int
+    Cursor: string
+}
+
+let emptyPageInfo () : PageInfoData =
+    { Page = 0; PerPage = 0; TotalPages = 0; Count = 0; TotalCount = 0; Cursor = "" }
+
+type CloudEdgeEvent =
+    | EvStarted of string * string * string
+    | EvProgress of string * int * int
+    | EvPageInfo of PageInfoData
+    | EvResult of int * string
+    | EvDiagnostic of string * string
+    | EvError of CloudEdgeError
+
+// -------------------------------------------------------------------------
+// 4. Secret & Authorization Header Redaction
+// -------------------------------------------------------------------------
+
+let ceToLowerAsciiByte (b: int) : int =
+    if b >= 65 && b <= 90 then b + 32 else b
+
+let ceMatchIgnoreCaseAt (hay: int array) (hayLen: int) (pos: int) (needle: int array) (needleLen: int) : bool =
+    if needleLen <= 0 || pos < 0 || pos + needleLen > hayLen then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < needleLen do
+            if ceToLowerAsciiByte (hay.[pos + i] &&& 255) <> ceToLowerAsciiByte (needle.[i] &&& 255) then
+                ok <- false
+            i <- i + 1
+        ok
+
+let ceMatchExactAt (hay: int array) (hayLen: int) (pos: int) (needle: int array) (needleLen: int) : bool =
+    if needleLen <= 0 || pos < 0 || pos + needleLen > hayLen then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < needleLen do
+            if (hay.[pos + i] &&& 255) <> (needle.[i] &&& 255) then
+                ok <- false
+            i <- i + 1
+        ok
+
+let ceAppendBytes (dst: int array) (dstLenRef: int array) (src: int array) (srcLen: int) : int array =
+    let mutable buf = dst
+    let cur = dstLenRef.[0]
+    let need = cur + srcLen
+    if need > buf.Length then
+        let mutable nc = if buf.Length > 0 then buf.Length * 2 else 256
+        while nc < need do nc <- nc * 2
+        let next : int array = Array.zeroCreate nc
+        let mutable i = 0
+        while i < cur do next.[i] <- buf.[i]; i <- i + 1
+        buf <- next
+    let mutable j = 0
+    while j < srcLen do
+        buf.[cur + j] <- src.[j] &&& 255
+        j <- j + 1
+    dstLenRef.[0] <- cur + srcLen
+    buf
+
+let ceReplaceBytesAll (src: int array) (srcLen: int) (needle: int array) (needleLen: int) (repl: int array) (replLen: int) : int array * int =
+    if needleLen <= 0 || srcLen < needleLen then
+        (src, srcLen)
+    else
+        let mutable out : int array = Array.zeroCreate (if srcLen + 64 > 256 then srcLen + 64 else 256)
+        let outLenRef : int array = Array.zeroCreate 1
+        let mutable i = 0
+        while i < srcLen do
+            if ceMatchExactAt src srcLen i needle needleLen then
+                out <- ceAppendBytes out outLenRef repl replLen
+                i <- i + needleLen
+            else
+                let one : int array = [ src.[i] &&& 255 ]
+                out <- ceAppendBytes out outLenRef one 1
+                i <- i + 1
+        (out, outLenRef.[0])
+
+/// Redact all occurrences of:
+///  1. Every explicit secret string in `secrets` (tokens, R2 secret keys, x-sensitive param/header values)
+///  2. Any `Authorization: <value>` or `Bearer <token>` pattern (case-insensitive)
+/// so no emitted Diagnostic / Started / Error event can leak credentials or x-sensitive fields.
+let redactSecrets (text: string) (secrets: string array) : string =
+    if text.Length = 0 then ""
+    else
+        let replBytes = fdStrToBytes "[REDACTED]"
+        let replLen = replBytes.Length
+        let mutable cur = fdStrToBytes text
+        let mutable curLen = cur.Length
+
+        // 1. Redact every registered secret value (exact match, longest first to avoid partial residue)
+        // Sort a local copy of indices by descending length
+        let order : int array = Array.zeroCreate secrets.Length
+        let mutable oi = 0
+        while oi < secrets.Length do order.[oi] <- oi; oi <- oi + 1
+        let mutable a = 0
+        while a < secrets.Length do
+            let mutable b = a + 1
+            while b < secrets.Length do
+                if secrets.[order.[b]].Length > secrets.[order.[a]].Length then
+                    let tmp = order.[a]
+                    order.[a] <- order.[b]
+                    order.[b] <- tmp
+                b <- b + 1
+            a <- a + 1
+
+        let mutable si = 0
+        while si < secrets.Length do
+            let sec = secrets.[order.[si]]
+            if sec.Length > 0 then
+                let sBytes = fdStrToBytes sec
+                let (nextBuf, nextLen) = ceReplaceBytesAll cur curLen sBytes sBytes.Length replBytes replLen
+                cur <- nextBuf
+                curLen <- nextLen
+            si <- si + 1
+
+        // 2. Redact any `Authorization:` header value to end-of-line (never stopping at `;`,
+        //    so AWS4-HMAC-SHA256 `SignedHeaders=a;b;c, Signature=...` is fully scrubbed!)
+        let authNeedle = fdStrToBytes "authorization:"
+        let mutable out : int array = Array.zeroCreate (if curLen + 64 > 256 then curLen + 64 else 256)
+        let outLenRef : int array = Array.zeroCreate 1
+        let mutable i = 0
+        while i < curLen do
+            if ceMatchIgnoreCaseAt cur curLen i authNeedle authNeedle.Length then
+                let pref = fdStrToBytes "Authorization: [REDACTED]"
+                out <- ceAppendBytes out outLenRef pref pref.Length
+                i <- i + authNeedle.Length
+                while i < curLen && cur.[i] <> 10 && cur.[i] <> 13 do
+                    i <- i + 1
+            else
+                let one : int array = [ cur.[i] &&& 255 ]
+                out <- ceAppendBytes out outLenRef one 1
+                i <- i + 1
+
+        // 3. Redact any standalone `Bearer <token>` token run
+        let cur2 = out
+        let cur2Len = outLenRef.[0]
+        let bearerNeedle = fdStrToBytes "bearer "
+        let mutable out2 : int array = Array.zeroCreate (if cur2Len + 64 > 256 then cur2Len + 64 else 256)
+        let out2LenRef : int array = Array.zeroCreate 1
+        let mutable j = 0
+        while j < cur2Len do
+            if ceMatchIgnoreCaseAt cur2 cur2Len j bearerNeedle bearerNeedle.Length then
+                let pref = fdStrToBytes "Bearer [REDACTED]"
+                out2 <- ceAppendBytes out2 out2LenRef pref pref.Length
+                j <- j + bearerNeedle.Length
+                while j < cur2Len && cur2.[j] > 32 && cur2.[j] <> 34 && cur2.[j] <> 39 && cur2.[j] <> 44 && cur2.[j] <> 59 && cur2.[j] <> 125 do
+                    j <- j + 1
+            else
+                let one : int array = [ cur2.[j] &&& 255 ]
+                out2 <- ceAppendBytes out2 out2LenRef one 1
+                j <- j + 1
+
+        fdSliceToStr out2 0 out2LenRef.[0]
+
+let redactError (err: CloudEdgeError) (secrets: string array) : CloudEdgeError =
+    {
+        ExitClass = err.ExitClass
+        Code = redactSecrets err.Code secrets
+        Message = redactSecrets err.Message secrets
+        HttpStatus = err.HttpStatus
+        RetryAfterSeconds = err.RetryAfterSeconds
+        Detail = redactSecrets err.Detail secrets
+    }

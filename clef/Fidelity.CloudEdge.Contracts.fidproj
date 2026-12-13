@@ -1,0 +1,24 @@
+# Pure-NTU Zone A Contracts for Fidelity.CloudEdge (Fidelity.CloudEdge #1).
+# Zero OS, filesystem, socket, TLS, FFI, or Console dependencies.
+
+[package]
+name = "Fidelity.CloudEdge.Contracts"
+version = "0.1.0"
+description = "Canonical closed error/exit-class contract (0..7), typed event stream, closed auth realms, pre-wire realm validator, and secret redactor for Fidelity.CloudEdge."
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+Farscape.OpenApi = { path = "../../Farscape/clef/Farscape.OpenApi.fidproj" }
+
+[build]
+output = "fidelity_cloudedge_contracts"
+output_kind = "library"
+sources = [
+    "CloudEdgeErrors.clef"
+]

@@ -1,0 +1,351 @@
+///{ POSIX environment, monotonic/realtime clocks, nanosleep, binary file I/O, and
+     symlink-proof TOCTOU-free 0600 credentials loader for Fidelity.CloudEdge Layer 0.
+     Uses Farscape-generated PosixSys (zero hand-written C shims, zero Console output).
+}///
+module Fidelity.CloudEdge.Creds
+
+open Fidelity.Data.SpanScanner
+open Fidelity.CloudEdge.Contracts
+open Fidelity.CloudEdge.PosixSys
+
+// Linux x86_64 struct stat ABI constants (verified against glibc sys/stat.h)
+let literal STAT_BUF_BYTES    = 144
+let literal STAT_OFF_ST_DEV   = 0
+let literal STAT_OFF_ST_INO   = 8
+let literal STAT_OFF_ST_MODE  = 24
+let literal STAT_OFF_ST_SIZE  = 48
+let literal S_IFMT            = 0xF000
+let literal S_IFREG           = 0x8000
+let literal PERM_MASK_07777   = 4095 // 0o7777 (includes setuid/setgid/sticky bits!)
+let literal PERM_REQ_0600     = 384  // 0o0600 (strictly rw------- with zero special bits)
+let literal MAX_CRED_FILE_LEN = 65536
+let literal MAX_OPCAT_BYTES   = 268435456 // 256 MiB safety bound
+
+prove posix_stat_mode_constants =
+    ensure (PERM_MASK_07777 = 4095 && PERM_REQ_0600 = 384 && STAT_BUF_BYTES = 144 && STAT_OFF_ST_DEV = 0 && STAT_OFF_ST_INO = 8 && STAT_OFF_ST_MODE = 24 && STAT_OFF_ST_SIZE = 48)
+
+let ceReadLe32 (buf: int array) (off: int) : int =
+    (buf.[off] &&& 255)
+    ||| ((buf.[off + 1] &&& 255) <<< 8)
+    ||| ((buf.[off + 2] &&& 255) <<< 16)
+    ||| ((buf.[off + 3] &&& 255) <<< 24)
+
+let ceReadLe64 (buf: int array) (off: int) : int =
+    let lo = ceReadLe32 buf off
+    let hi = ceReadLe32 buf (off + 4)
+    lo ||| (hi <<< 32)
+
+let ceWriteLe64 (buf: int array) (off: int) (v: int) : unit =
+    buf.[off]     <- v &&& 255
+    buf.[off + 1] <- (Bits.shrUnsigned v 8) &&& 255
+    buf.[off + 2] <- (Bits.shrUnsigned v 16) &&& 255
+    buf.[off + 3] <- (Bits.shrUnsigned v 24) &&& 255
+    buf.[off + 4] <- (Bits.shrUnsigned v 32) &&& 255
+    buf.[off + 5] <- (Bits.shrUnsigned v 40) &&& 255
+    buf.[off + 6] <- (Bits.shrUnsigned v 48) &&& 255
+    buf.[off + 7] <- (Bits.shrUnsigned v 56) &&& 255
+
+let posixReadErrno () : int =
+    let h = c_errno_location ()
+    let buf : int array = Array.zeroCreate 4
+    let _ = c_memcpy_handle buf h 4
+    ceReadLe32 buf 0
+
+let formatOctal4 (modeBits: int) : string =
+    let m = modeBits &&& 4095
+    let d0 = (m >>> 9) &&& 7
+    let d1 = (m >>> 6) &&& 7
+    let d2 = (m >>> 3) &&& 7
+    let d3 = m &&& 7
+    let buf : int array = [ 48 + d0; 48 + d1; 48 + d2; 48 + d3 ]
+    fdSliceToStr buf 0 4
+
+let posixGetEnv (name: string) : option<string> =
+    if name.Length = 0 then None
+    else
+        match c_getenv_handle name with
+        | None -> None
+        | Some h ->
+            let len = c_strlen_handle h
+            if len < 0 || len > 1048576 then None
+            elif len = 0 then Some ""
+            else
+                let buf : int array = Array.zeroCreate len
+                let _ = c_memcpy_handle buf h len
+                Some (fdSliceToStr buf 0 len)
+
+let posixMonotonicNowNs () : int =
+    let ts : int array = Array.zeroCreate 16
+    let _ = c_clock_gettime CLOCK_MONOTONIC ts
+    let sec = ceReadLe64 ts 0
+    let nsec = ceReadLe64 ts 8
+    sec * 1000000000 + nsec
+
+let posixMonotonicNowMs () : int =
+    posixMonotonicNowNs () / 1000000
+
+let posixRealtimeNowSec () : int =
+    let ts : int array = Array.zeroCreate 16
+    let _ = c_clock_gettime CLOCK_REALTIME ts
+    ceReadLe64 ts 0
+
+/// Interrupt-safe sleep in milliseconds via POSIX nanosleep(2).
+let posixSleepMs (ms: int) : unit =
+    if ms > 0 then
+        let req : int array = Array.zeroCreate 16
+        let rem : int array = Array.zeroCreate 16
+        ceWriteLe64 req 0 (ms / 1000)
+        ceWriteLe64 req 8 ((ms % 1000) * 1000000)
+        let mutable pending = true
+        while pending do
+            let rc = c_nanosleep req rem
+            if rc = 0 then
+                pending <- false
+            else
+                let e = posixReadErrno ()
+                if e = EINTR then
+                    let mutable i = 0
+                    while i < 16 do req.[i] <- rem.[i]; i <- i + 1
+                else
+                    pending <- false
+
+/// Read a binary file via Farscape byte-bounded pread(2) (`fopen` + `fstat` + `pread` + `fclose`).
+let posixReadBinaryFile (path: string) : Result<int array * int, CloudEdgeError> =
+    if path.Length = 0 then
+        Error (mkCloudEdgeError ExitUsageError "FILE_PATH_EMPTY" "File path must not be empty")
+    else
+        match c_fopen path "rb" with
+        | None ->
+            let e = posixReadErrno ()
+            Error (mkCloudEdgeError ExitNotFound "FILE_OPEN_FAILED" $"Unable to open file '{path}' (errno={e})")
+        | Some fp ->
+            let fd = c_fileno fp
+            let stBuf : int array = Array.zeroCreate STAT_BUF_BYTES
+            if fd < 0 || c_fstat fd stBuf <> 0 then
+                let e = posixReadErrno ()
+                let _ = c_fclose fp
+                Error (mkCloudEdgeError ExitApiError "FILE_STAT_FAILED" $"Unable to fstat file '{path}' (errno={e})")
+            else
+                let fMode = ceReadLe32 stBuf STAT_OFF_ST_MODE
+                let fSize = ceReadLe64 stBuf STAT_OFF_ST_SIZE
+                if (fMode &&& S_IFMT) <> S_IFREG then
+                    let _ = c_fclose fp
+                    Error (mkCloudEdgeError ExitUsageError "FILE_NOT_REGULAR" $"Path '{path}' is not a regular file")
+                elif fSize < 0 || fSize > MAX_OPCAT_BYTES then
+                    let _ = c_fclose fp
+                    Error (mkCloudEdgeError ExitUsageError "FILE_SIZE_OUT_OF_RANGE" $"File '{path}' size {fSize} out of safe bounds")
+                elif fSize = 0 then
+                    let _ = c_fclose fp
+                    Ok (Array.zeroCreate 0, 0)
+                else
+                    let buf : int array = Array.zeroCreate fSize
+                    let readRes = posixPreadExact fd 0 fSize buf
+                    let _ = c_fclose fp
+                    match readRes with
+                    | Ok () -> Ok (buf, fSize)
+                    | Error e -> Error e
+
+/// Read an exact byte range `[off .. off+len)` from an open file descriptor via POSIX pread(2).
+let posixPreadExact (fd: int) (off: int) (len: int) (dst: int array) : Result<unit, CloudEdgeError> =
+    if fd < 0 || off < 0 || len < 0 || len > dst.Length then
+        Error (mkCloudEdgeError ExitApiError "PREAD_INVALID_RANGE" $"Invalid pread range off={off} len={len} cap={dst.Length}")
+    elif len = 0 then Ok ()
+    else
+        let mutable got = 0
+        let mutable err : option<CloudEdgeError> = None
+        let scratch : int array = Array.zeroCreate (if len <= 65536 then len else 65536)
+        while (match err with | None -> true | Some _ -> false) && got < len do
+            let rem = len - got
+            let want = if rem <= scratch.Length then rem else scratch.Length
+            let n = if want >= 0 && want <= scratch.Length then c_pread fd scratch want (off + got) else (-1)
+            if n > 0 then
+                let mutable i = 0
+                while i < n do
+                    dst.[got + i] <- scratch.[i] &&& 255
+                    i <- i + 1
+                got <- got + n
+            elif n = 0 then
+                err <- Some (mkCloudEdgeError ExitApiError "PREAD_EOF" $"Unexpected EOF in pread at off={off + got} (wanted {len}, got {got})")
+            else
+                let e = posixReadErrno ()
+                if e <> EINTR then
+                    err <- Some (mkCloudEdgeError ExitApiError "PREAD_FAILED" $"pread failed at off={off + got} (errno={e})")
+        match err with
+        | Some e -> Error e
+        | None -> Ok ()
+
+/// Open a regular file for random-access pread(2), returning `(fileHandle, fd, fileSize)`.
+let posixOpenRegularReadOnly (path: string) : Result<CHandle<CFile> * int * int, CloudEdgeError> =
+    if path.Length = 0 then
+        Error (mkCloudEdgeError ExitUsageError "FILE_PATH_EMPTY" "File path must not be empty")
+    else
+        match c_fopen path "rb" with
+        | None ->
+            let e = posixReadErrno ()
+            Error (mkCloudEdgeError ExitNotFound "FILE_OPEN_FAILED" $"Unable to open file '{path}' (errno={e})")
+        | Some fp ->
+            let fd = c_fileno fp
+            let stBuf : int array = Array.zeroCreate STAT_BUF_BYTES
+            if fd < 0 || c_fstat fd stBuf <> 0 then
+                let e = posixReadErrno ()
+                let _ = c_fclose fp
+                Error (mkCloudEdgeError ExitApiError "FILE_STAT_FAILED" $"Unable to fstat file '{path}' (errno={e})")
+            else
+                let fMode = ceReadLe32 stBuf STAT_OFF_ST_MODE
+                let fSize = ceReadLe64 stBuf STAT_OFF_ST_SIZE
+                if (fMode &&& S_IFMT) <> S_IFREG then
+                    let _ = c_fclose fp
+                    Error (mkCloudEdgeError ExitUsageError "FILE_NOT_REGULAR" $"Path '{path}' is not a regular file")
+                elif fSize < 0 || fSize > MAX_OPCAT_BYTES then
+                    let _ = c_fclose fp
+                    Error (mkCloudEdgeError ExitUsageError "FILE_SIZE_OUT_OF_RANGE" $"File '{path}' size {fSize} out of safe bounds")
+                else
+                    Ok (fp, fd, fSize)
+
+/// Symlink-proof, TOCTOU-verified credentials file reader enforcing regular file, identical `(st_dev, st_ino)`
+/// between `lstat` and opened `fstat`, and strict `0600` mode (masking full `07777` including setuid/setgid/sticky bits).
+let posixReadSecretFile0600 (path: string) : Result<string, CloudEdgeError> =
+    if path.Length = 0 then
+        Error (mkCloudEdgeError ExitAuthError "CRED_FILE_EMPTY_PATH" "Credentials file path is empty")
+    else
+        let lstatBuf : int array = Array.zeroCreate STAT_BUF_BYTES
+        if c_lstat path lstatBuf <> 0 then
+            let e = posixReadErrno ()
+            Error (mkCloudEdgeError ExitAuthError "CRED_FILE_NOT_FOUND" $"Credentials file '{path}' cannot be stat'd (errno={e})")
+        else
+            let lDev = ceReadLe64 lstatBuf STAT_OFF_ST_DEV
+            let lIno = ceReadLe64 lstatBuf STAT_OFF_ST_INO
+            let lMode = ceReadLe32 lstatBuf STAT_OFF_ST_MODE
+            if (lMode &&& S_IFMT) <> S_IFREG then
+                Error (mkCloudEdgeError ExitAuthError "CRED_FILE_NOT_REGULAR" $"Refusing credentials file '{path}': must be a regular file (not a symlink/directory/FIFO)")
+            else
+                match c_fopen path "rb" with
+                | None ->
+                    let e = posixReadErrno ()
+                    Error (mkCloudEdgeError ExitAuthError "CRED_FILE_OPEN_FAILED" $"Unable to open credentials file '{path}' (errno={e})")
+                | Some fp ->
+                    let fd = c_fileno fp
+                    let fstatBuf : int array = Array.zeroCreate STAT_BUF_BYTES
+                    if fd < 0 || c_fstat fd fstatBuf <> 0 then
+                        let e = posixReadErrno ()
+                        let _ = c_fclose fp
+                        Error (mkCloudEdgeError ExitAuthError "CRED_FILE_FSTAT_FAILED" $"Unable to fstat credentials file '{path}' (errno={e})")
+                    else
+                        let fDev = ceReadLe64 fstatBuf STAT_OFF_ST_DEV
+                        let fIno = ceReadLe64 fstatBuf STAT_OFF_ST_INO
+                        let fMode = ceReadLe32 fstatBuf STAT_OFF_ST_MODE
+                        let fSize = ceReadLe64 fstatBuf STAT_OFF_ST_SIZE
+                        let permBits = fMode &&& PERM_MASK_07777
+                        if fDev <> lDev || fIno <> lIno then
+                            let _ = c_fclose fp
+                            Error (mkCloudEdgeError ExitAuthError "CRED_FILE_TOCTOU_CHANGED" $"Refusing credentials file '{path}': device/inode changed between lstat and open")
+                        elif (fMode &&& S_IFMT) <> S_IFREG then
+                            let _ = c_fclose fp
+                            Error (mkCloudEdgeError ExitAuthError "CRED_FILE_NOT_REGULAR" $"Refusing credentials file '{path}': opened descriptor is not a regular file")
+                        elif permBits <> PERM_REQ_0600 then
+                            let _ = c_fclose fp
+                            let oct = formatOctal4 permBits
+                            Error (mkCloudEdgeError ExitAuthError "CRED_FILE_BAD_PERMS" $"Refusing credentials file '{path}' with permissions {oct}: file mode must be strictly 0600 (run chmod 0600)")
+                        elif fSize <= 0 || fSize > MAX_CRED_FILE_LEN then
+                            let _ = c_fclose fp
+                            Error (mkCloudEdgeError ExitAuthError "CRED_FILE_INVALID_SIZE" $"Credentials file '{path}' has invalid size {fSize}")
+                        else
+                            let buf : int array = Array.zeroCreate fSize
+                            let readRes = posixPreadExact fd 0 fSize buf
+                            let _ = c_fclose fp
+                            match readRes with
+                            | Error e -> Error (mkCloudEdgeError ExitAuthError "CRED_FILE_SHORT_READ" $"Failed reading credentials file '{path}': {e.Message}")
+                            | Ok () -> Ok (fdSliceToStr buf 0 fSize)
+
+let ceTrimAscii (s: string) : string =
+    let bs = fdStrToBytes s
+    let mutable lo = 0
+    let mutable hi = bs.Length
+    while lo < hi && (bs.[lo] = 32 || bs.[lo] = 9 || bs.[lo] = 10 || bs.[lo] = 13) do lo <- lo + 1
+    while hi > lo && (bs.[hi - 1] = 32 || bs.[hi - 1] = 9 || bs.[hi - 1] = 10 || bs.[hi - 1] = 13) do hi <- hi - 1
+    fdSliceToStr bs lo (hi - lo)
+
+let ceUnquoteValue (raw: string) : string =
+    let t = ceTrimAscii raw
+    if t.Length >= 2 then
+        let c0 = int t.[0]
+        let c1 = int t.[t.Length - 1]
+        if (c0 = 34 && c1 = 34) || (c0 = 39 && c1 = 39) then
+            let bs = fdStrToBytes t
+            fdSliceToStr bs 1 (bs.Length - 2)
+        else t
+    else t
+
+/// Parse key=value or bare-token credentials file content.
+/// Recognizes `CLOUDFLARE_API_TOKEN=...` or `api_token=...`, or a bare single non-comment line token.
+let parseCredFileValue (content: string) (wantedKey: string) : option<string> =
+    let bs = fdStrToBytes content
+    let n = bs.Length
+    let mutable pos = 0
+    let mutable found : option<string> = None
+    let mutable bareToken : option<string> = None
+    while pos < n && (match found with | None -> true | Some _ -> false) do
+        let lineStart = pos
+        while pos < n && bs.[pos] <> 10 do pos <- pos + 1
+        let lineEnd = if pos > lineStart && bs.[pos - 1] = 13 then pos - 1 else pos
+        if pos < n && bs.[pos] = 10 then pos <- pos + 1
+        let line = ceTrimAscii (fdSliceToStr bs lineStart (lineEnd - lineStart))
+        if line.Length > 0 && int line.[0] <> 35 then
+            let lBytes = fdStrToBytes line
+            let mutable eqIdx = -1
+            let mutable k = 0
+            while eqIdx < 0 && k < lBytes.Length do
+                if lBytes.[k] = 61 then eqIdx <- k
+                k <- k + 1
+            if eqIdx > 0 then
+                let key = ceTrimAscii (fdSliceToStr lBytes 0 eqIdx)
+                let v = ceUnquoteValue (fdSliceToStr lBytes (eqIdx + 1) (lBytes.Length - eqIdx - 1))
+                if key = wantedKey || (wantedKey = "CLOUDFLARE_API_TOKEN" && (key = "api_token" || key = "token")) then
+                    if v.Length > 0 then found <- Some v
+            else
+                if wantedKey = "CLOUDFLARE_API_TOKEN" && (match bareToken with | None -> true | Some _ -> false) then
+                    bareToken <- Some (ceUnquoteValue line)
+    match found with
+    | Some v -> Some v
+    | None -> bareToken
+
+let defaultCredentialsFilePath () : Result<string, CloudEdgeError> =
+    match posixGetEnv "HOME" with
+    | Some home when home.Length > 0 -> Ok (home + "/.config/clef-cloud/credentials")
+    | _ -> Error (mkCloudEdgeError ExitAuthError "HOME_UNSET" "HOME environment variable is unset; cannot locate ~/.config/clef-cloud/credentials")
+
+/// Authoritative credential loader precedence (Fidelity.CloudEdge #1 AC 2):
+///   1. `--token-env <VAR>` (if explicitly specified: fail closed if unset/empty — never silently fall back!)
+///   2. `CLOUDFLARE_API_TOKEN` environment variable
+///   3. `~/.config/clef-cloud/credentials` (or explicit `credFileOverride`) — strictly enforced regular file mode 0600.
+let loadApiTokenCredential (tokenEnvOverride: option<string>) (credFileOverride: option<string>) : Result<CredentialMaterial * string, CloudEdgeError> =
+    match tokenEnvOverride with
+    | Some envName ->
+        if envName.Length = 0 then
+            Error (mkCloudEdgeError ExitUsageError "TOKEN_ENV_EMPTY" "--token-env variable name must not be empty")
+        else
+            match posixGetEnv envName with
+            | Some v ->
+                let trimmed = ceTrimAscii v
+                if trimmed.Length > 0 then Ok (CredApiToken trimmed, $"env:{envName}")
+                else Error (mkCloudEdgeError ExitAuthError "AUTH_ENV_EMPTY" $"Environment variable '{envName}' (from --token-env) is empty")
+            | None ->
+                Error (mkCloudEdgeError ExitAuthError "AUTH_ENV_UNSET" $"Environment variable '{envName}' (from --token-env) is not set")
+    | None ->
+        match posixGetEnv "CLOUDFLARE_API_TOKEN" with
+        | Some v when (ceTrimAscii v).Length > 0 ->
+            Ok (CredApiToken (ceTrimAscii v), "env:CLOUDFLARE_API_TOKEN")
+        | _ ->
+            let pathRes : Result<string, CloudEdgeError> =
+                match credFileOverride with
+                | Some p -> Ok p
+                | None -> defaultCredentialsFilePath ()
+            match pathRes with
+            | Error e -> Error e
+            | Ok path ->
+                match posixReadSecretFile0600 path with
+                | Error e -> Error e
+                | Ok content ->
+                    match parseCredFileValue content "CLOUDFLARE_API_TOKEN" with
+                    | Some tok when tok.Length > 0 -> Ok (CredApiToken tok, $"file:{path}")
+                    | _ -> Error (mkCloudEdgeError ExitAuthError "CRED_FILE_NO_TOKEN" $"Credentials file '{path}' does not contain CLOUDFLARE_API_TOKEN")

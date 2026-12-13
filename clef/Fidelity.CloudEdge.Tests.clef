@@ -1,0 +1,842 @@
+///{ Discriminating control test suite for Fidelity.CloudEdge #1 (Cycle 2 — zero gaps):
+     - Positive controls:
+       * True end-to-end <5 ms cold open of 11.5 MiB cloudflare.opcat from disk via pread(2)
+       * Streaming OPCAT_SHA256 verification + tampered-payload rejection (unchanged header, flipped body byte)
+       * Genuine Okapi BM25 search "d1" verifying top rank `d1-list-databases` and monotonic scores
+       * 2-page paginated list over real loopback TLS 1.3 verifying exact item count & PageInfo events
+       * Lenient D1 Cloudflare.Ops.projectD1DatabaseSummary with added unknown `read_replication` field
+       * Exact RFC 1321 MD5 & AWS SigV4 KAT (unsorted query `b=2&a=1` canonicalization + full 64-hex signature)
+       * All 3 RFC 9110 HTTP-date formats (IMF-fixdate, RFC 850, ANSI asctime)
+       * Live send-path `x-sensitive` redaction with URL-reserved characters (`abc+def/ghi=`) across all events
+       * Default `$HOME/.config/clef-cloud/credentials` + `--token-env` + `CLOUDFLARE_API_TOKEN` precedence
+       * Pagination initial `page=2` (single request, no double-fetch) & strict `MaxItems` truncation
+     - Exact-reason negatives:
+       * Unknown parameter -> EXIT_USAGE_ERROR (2) naming param (0 sends)
+       * `x-forge-require-confirmation` with `Confirmed=false` AND with `Confirmed=true, ConfirmToken=""` -> EXIT_USAGE_ERROR (2) (0 sends)
+       * Credentials file mode `0644`, special-bit mode `01600`, and symlink -> EXIT_AUTH_ERROR (3)
+       * Untrusted third-party / cleartext `http://evil.example.com` and `https://evil.example.com` BaseUrlOverride -> EXIT_AUTH_ERROR (3) (0 sends)
+       * `--set` traversing existing array, flat `SCHEMA_OBJECT` scalar, multipart+`--body` conflict -> EXIT_USAGE_ERROR (2)
+     - Fault-injection negatives (real loopback TLS 1.3 server):
+       * HTTP 200 with `{"success":false}`, missing `success`, non-bool `success`, malformed JSON -> EXIT_API_ERROR (1)
+       * `ApiToken` on `PagesUploadJwt` route & `PagesUploadJwt` on `ApiToken` route -> EXIT_AUTH_ERROR (3) pre-wire (0 sends)
+       * Repeated pagination cursor -> EXIT_API_ERROR (1); empty-page termination
+       * HTTP 429 with `Retry-After: 1` retries & succeeds; persistent 429 exhausts 5 attempts -> EXIT_RATE_LIMITED (5)
+       * HTTP 503 on idempotent GET retries & succeeds; HTTP 503 on D1 `/query` POST NEVER retries EVEN when `AllowIdempotentPost=true`!
+}///
+module Fidelity.CloudEdge.Tests
+
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Json
+open Farscape.OpenApi.Types
+open Fidelity.Platform.Http.Types
+open Fidelity.Platform.Http.Linux.HttpTransport
+open Fidelity.CloudEdge.Contracts
+open Fidelity.CloudEdge.Creds
+open Fidelity.CloudEdge.SigV4
+open Fidelity.CloudEdge.Envelope
+open Fidelity.CloudEdge.Retry
+open Fidelity.CloudEdge.Catalog
+open Fidelity.CloudEdge.Executor
+open Cloudflare.Ops
+
+let strContains (hay: string) (needle: string) : bool =
+    if needle.Length = 0 then true
+    elif hay.Length < needle.Length then false
+    else
+        let hb = fdStrToBytes hay
+        let nb = fdStrToBytes needle
+        let mutable found = false
+        let mutable i = 0
+        while not found && i + nb.Length <= hb.Length do
+            let mutable eq = true
+            let mutable j = 0
+            while eq && j < nb.Length do
+                if hb.[i + j] <> nb.[j] then eq <- false
+                j <- j + 1
+            if eq then found <- true
+            i <- i + 1
+        found
+
+let findFirstOpWithFlag (cat: CloudEdgeCatalog) (flagMask: int) : int =
+    let mutable found = (-1)
+    let mutable i = 0
+    while found < 0 && i < cat.OpsCount do
+        match getOpInfo cat i with
+        | Ok op when (op.Flags &&& flagMask) <> 0 -> found <- i
+        | _ -> ()
+        i <- i + 1
+    found
+
+let findFirstOpWithRealm (cat: CloudEdgeCatalog) (realmTag: int) : int =
+    let mutable found = (-1)
+    let mutable i = 0
+    while found < 0 && i < cat.OpsCount do
+        match getOpInfo cat i with
+        | Ok op when op.AuthRealmTag = realmTag -> found <- i
+        | _ -> ()
+        i <- i + 1
+    found
+
+let findOpWithSensitiveParam (cat: CloudEdgeCatalog) : int * string =
+    let mutable foundOp = (-1)
+    let mutable foundParam = ""
+    let mutable i = 0
+    while foundOp < 0 && i < cat.OpsCount do
+        match getOpInfo cat i with
+        | Ok op when op.AuthRealmTag = REALM_API_TOKEN ->
+            match getOpParams cat op with
+            | Ok ps ->
+                let mutable k = 0
+                while foundOp < 0 && k < ps.Length do
+                    if ps.[k].Sensitive && ps.[k].Location <> PARAM_BODY_MEDIA then
+                        foundOp <- i
+                        foundParam <- ps.[k].Name
+                    k <- k + 1
+            | Error _ -> ()
+        | _ -> ()
+        i <- i + 1
+    (foundOp, foundParam)
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let mutable opcatPath = ""
+    let mutable tamperedOpcatPath = ""
+    let mutable caPath = ""
+    let mutable baseUrl = ""
+    let mutable credGoodPath = ""
+    let mutable credBadPath = ""
+    let mutable credStickyPath = ""
+    let mutable credSymPath = ""
+    let mutable checkTier2Only = false
+    let mutable ai = 0
+    while ai < argv.Length do
+        if argv.[ai] = "--opcat" && ai + 1 < argv.Length then opcatPath <- argv.[ai + 1]; ai <- ai + 2
+        elif argv.[ai] = "--tampered-opcat" && ai + 1 < argv.Length then tamperedOpcatPath <- argv.[ai + 1]; ai <- ai + 2
+        elif argv.[ai] = "--ca" && ai + 1 < argv.Length then caPath <- argv.[ai + 1]; ai <- ai + 2
+        elif argv.[ai] = "--base-url" && ai + 1 < argv.Length then baseUrl <- argv.[ai + 1]; ai <- ai + 2
+        elif argv.[ai] = "--cred-good" && ai + 1 < argv.Length then credGoodPath <- argv.[ai + 1]; ai <- ai + 2
+        elif argv.[ai] = "--cred-bad" && ai + 1 < argv.Length then credBadPath <- argv.[ai + 1]; ai <- ai + 2
+        elif argv.[ai] = "--cred-sticky" && ai + 1 < argv.Length then credStickyPath <- argv.[ai + 1]; ai <- ai + 2
+        elif argv.[ai] = "--cred-sym" && ai + 1 < argv.Length then credSymPath <- argv.[ai + 1]; ai <- ai + 2
+        elif argv.[ai] = "--check-tier2-env" then checkTier2Only <- true; ai <- ai + 1
+        else ai <- ai + 1
+
+    if checkTier2Only then
+        match loadApiTokenCredential None None with
+        | Ok (CredApiToken tok, src) when tok = "tier2-cf-api-token-999" && src = "env:CLOUDFLARE_API_TOKEN" ->
+            Console.writeln $"PASS creds_loader_tier2_cf_api_token: src={src}"
+            0
+        | Ok (_, src) ->
+            Console.ewriteln $"FAIL creds_loader_tier2_cf_api_token: wrong value/src={src}"
+            1
+        | Error e ->
+            Console.ewriteln $"FAIL creds_loader_tier2_cf_api_token: {e.Code} {e.Message}"
+            1
+    elif opcatPath.Length = 0 || caPath.Length = 0 || baseUrl.Length = 0 then
+        Console.ewriteln "Usage: Fidelity.CloudEdge.Tests --opcat <cloudflare.opcat> --tampered-opcat <bad.opcat> --ca <ca.pem> --base-url <https://localhost:PORT/client/v4> --cred-good <0600> --cred-bad <0644> --cred-sticky <01600> --cred-sym <symlink>"
+        2
+    else
+        let mutable passed = 0
+        let mutable failed = 0
+        let assertCheck (name: string) (cond: bool) (detail: string) : unit =
+            if cond then
+                passed <- passed + 1
+                Console.writeln $"PASS {name}: {detail}"
+            else
+                failed <- failed + 1
+                Console.ewriteln $"FAIL {name}: {detail}"
+
+        let tlsSend (httpReq: HttpRequest) : Result<HttpResponse, HttpError> =
+            HttpTransport.executeBlocking httpReq (VerifyPinnedCaFile caPath)
+
+        // -----------------------------------------------------------------
+        // 1. Positive Control: TRUE End-to-End Cold Open of 11.5 MiB cloudflare.opcat (< 5 ms!)
+        //    Includes fopen + fstat + pread(header+BM25) + directory/accounting/digest verification!
+        // -----------------------------------------------------------------
+        let tCold0 = posixMonotonicNowNs ()
+        match openCloudflareCatalogFile opcatPath with
+        | Error e ->
+            assertCheck "opcat_cold_open_under_5ms" false $"openCloudflareCatalogFile failed: {e.Code} {e.Message}"
+            1
+        | Ok cat ->
+            let tCold1 = posixMonotonicNowNs ()
+            let coldOpenUs = (tCold1 - tCold0) / 1000
+            assertCheck "opcat_cold_open_under_5ms"
+                (coldOpenUs < 5000 && cat.EligibleOps = ELIGIBLE_OP_COUNT && cat.TotalOps = TOTAL_OP_COUNT && cat.FileBytesLen = 11509448)
+                $"endToEndColdOpenUs={coldOpenUs}us totalOps={cat.TotalOps} eligibleOps={cat.EligibleOps} bytes={cat.FileBytesLen}"
+
+            // Streaming full-file OPCAT_SHA256 verification (before executing operations!)
+            match verifyCatalogFileSha256 cat OPCAT_SHA256 with
+            | Ok actualSha ->
+                assertCheck "opcat_streaming_sha256_verified" (actualSha = OPCAT_SHA256) $"sha256={actualSha}"
+            | Error e ->
+                assertCheck "opcat_streaming_sha256_verified" false $"{e.Code}: {e.Message}"
+
+            // Negative: tampered catalog payload with unchanged header MUST fail verifyCatalogFileSha256
+            if tamperedOpcatPath.Length > 0 then
+                match openCloudflareCatalogFile tamperedOpcatPath with
+                | Ok tCat ->
+                    let tamperRes = verifyCatalogFileSha256 tCat OPCAT_SHA256
+                    closeCatalog tCat
+                    let okTamper =
+                        match tamperRes with
+                        | Error e -> e.ExitClass = ExitApiError && e.Code = "OPCAT_SHA256_MISMATCH"
+                        | Ok _ -> false
+                    assertCheck "neg_opcat_tampered_payload_rejected" okTamper "flipped body byte with intact header caught by OPCAT_SHA256"
+                | Error e ->
+                    assertCheck "neg_opcat_tampered_payload_rejected" true $"rejected at open: {e.Code}"
+
+            // Negative: empty expected digest MUST fail closed (never skip digest check!)
+            let emptyDigRes = openCatalogFile opcatPath "" ""
+            let emptyDigRejected =
+                match emptyDigRes with
+                | Error e -> e.ExitClass = ExitUsageError && e.Code = "OPCAT_EXPECTED_DIGEST_REQUIRED"
+                | Ok c -> closeCatalog c; false
+            assertCheck "neg_opcat_empty_digest_refused" emptyDigRejected "empty digest strings refused fail-closed"
+
+            // Negative: mismatched effectiveSpecSha256 fails closed
+            let badDigRes = openCatalogFile opcatPath SOURCE_SPEC_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"
+            let badDigRejected =
+                match badDigRes with
+                | Error e -> e.ExitClass = ExitApiError && e.Code = "OPCAT_DIGEST_MISMATCH"
+                | Ok c -> closeCatalog c; false
+            assertCheck "opcat_digest_mismatch_fails_closed" badDigRejected "mismatched EFFECTIVE_SPEC_SHA256 rejected"
+
+            // -----------------------------------------------------------------
+            // 2. Positive Control: Genuine Okapi BM25 search for "d1"
+            // -----------------------------------------------------------------
+            let d1Hits = searchOps cat "d1" 20
+            let mutable monotonicScores = true
+            let mutable hi = 1
+            while hi < d1Hits.Length do
+                if d1Hits.[hi].Score > d1Hits.[hi - 1].Score then monotonicScores <- false
+                hi <- hi + 1
+            let topOp = if d1Hits.Length > 0 then d1Hits.[0].OpId else "none"
+            let topScore = if d1Hits.Length > 0 then d1Hits.[0].Score else 0
+            assertCheck "bm25_search_d1"
+                (d1Hits.Length > 0 && topOp = "d1-list-databases" && topScore > 0 && monotonicScores)
+                $"hits={d1Hits.Length} top={topOp} topScore={topScore} monotonic={monotonicScores}"
+
+            // -----------------------------------------------------------------
+            // 3. Positive Control: 2-Page Paginated D1 List over Real Loopback TLS
+            //    + Lenient Cloudflare.Ops.projectD1DatabaseSummary with added `read_replication`!
+            // -----------------------------------------------------------------
+            let secretToken = "cf-super-secret-token-987654321"
+            let apiCred = CredApiToken secretToken
+            let mutable pageInfoCount = 0
+            let mutable resultEventsCount = 0
+            let mutable leakedSecretInEvents = false
+            let mutable capturedPage1Body = ""
+            let observeEvent (ev: CloudEdgeEvent) : unit =
+                match ev with
+                | EvStarted (opId, m, p) ->
+                    if strContains opId secretToken || strContains m secretToken || strContains p secretToken then
+                        leakedSecretInEvents <- true
+                | EvPageInfo pi ->
+                    if strContains pi.Cursor secretToken then leakedSecretInEvents <- true
+                    pageInfoCount <- pageInfoCount + 1
+                | EvResult (_, body) ->
+                    if strContains body secretToken then leakedSecretInEvents <- true
+                    if resultEventsCount = 0 then capturedPage1Body <- body
+                    resultEventsCount <- resultEventsCount + 1
+                | EvDiagnostic (_, msg) ->
+                    if strContains msg secretToken || strContains msg "Bearer cf-" then
+                        leakedSecretInEvents <- true
+                | EvError e ->
+                    if strContains e.Code secretToken || strContains e.Message secretToken || strContains e.Detail secretToken then
+                        leakedSecretInEvents <- true
+                | EvProgress _ -> ()
+
+            let d1Req : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-test-001" } ]
+                    PaginateAll = true
+                    BaseUrlOverride = Some baseUrl
+            }
+            match executeOperation cat d1Req tlsSend posixSleepMs posixRealtimeNowSec observeEvent with
+            | Error e ->
+                assertCheck "loopback_tls_d1_two_page_list" false $"unexpected error {e.Code}: {e.Message}"
+            | Ok res ->
+                assertCheck "loopback_tls_d1_two_page_list"
+                    (res.Pages.Length = 2 && res.TotalItems = 3 && pageInfoCount = 2 && resultEventsCount = 2 && not leakedSecretInEvents)
+                    $"pages={res.Pages.Length} totalItems={res.TotalItems} pageInfoEvents={pageInfoCount} leakedSecret={leakedSecretInEvents}"
+
+                let p1Bytes = fdStrToBytes capturedPage1Body
+                let nodes = jsonNodeSoaCreate 256
+                let spans = jsonSpanSoaCreate 256
+                let escPool : int array = Array.zeroCreate 512
+                let meta : int array = Array.zeroCreate 8
+                let rootId = jsonParseBorrowed p1Bytes p1Bytes.Length nodes spans escPool meta
+                let hasAdditive = strContains capturedPage1Body "read_replication"
+                match projectD1DatabaseSummary nodes p1Bytes p1Bytes.Length escPool meta rootId with
+                | Error pe ->
+                    assertCheck "lenient_d1_projection_additive_field" false $"projection failed: {pe}"
+                | Ok items ->
+                    let okItems =
+                        hasAdditive && items.Length = 2 &&
+                        items.[0].uuid = "d1-uuid-0001" && items.[0].name = "alpha-db" &&
+                        items.[1].uuid = "d1-uuid-0002" && items.[1].name = "beta-db"
+                    assertCheck "lenient_d1_projection_additive_field" okItems
+                        $"hasReadReplication={hasAdditive} count={items.Length} item0=({items.[0].uuid},{items.[0].name})"
+
+            // Pagination edge cases:
+            // (a) Starting at `page=2` of 2 requests page 2 ONCE and returns 1 item (no double-fetch!)
+            let p2Req : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-start-p2" }; { Key = "page"; Value = "2" } ]
+                    PaginateAll = true
+                    BaseUrlOverride = Some baseUrl
+            }
+            match executeOperation cat p2Req tlsSend posixSleepMs posixRealtimeNowSec (fun _ -> ()) with
+            | Ok res ->
+                assertCheck "pagination_start_at_page2_no_double_fetch"
+                    (res.Pages.Length = 1 && res.TotalItems = 1)
+                    $"pages={res.Pages.Length} totalItems={res.TotalItems}"
+            | Error e ->
+                assertCheck "pagination_start_at_page2_no_double_fetch" false $"{e.Code}: {e.Message}"
+
+            // (b) `MaxItems = 1` on 2-item page truncates emitted `EvResult` JSON and `TotalItems` strictly to 1!
+            let mutable maxItemsBody = ""
+            let maxReq : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-max-items" } ]
+                    PaginateAll = true
+                    MaxItems = 1
+                    BaseUrlOverride = Some baseUrl
+            }
+            match executeOperation cat maxReq tlsSend posixSleepMs posixRealtimeNowSec (fun ev ->
+                match ev with | EvResult (_, b) -> maxItemsBody <- b | _ -> ()) with
+            | Ok res ->
+                let hasFirst = strContains maxItemsBody "d1-uuid-0001"
+                let hasSecond = strContains maxItemsBody "d1-uuid-0002"
+                assertCheck "pagination_max_items_strict_cap"
+                    (res.Pages.Length = 1 && res.TotalItems = 1 && hasFirst && not hasSecond)
+                    $"pages={res.Pages.Length} totalItems={res.TotalItems} hasFirst={hasFirst} hasSecond={hasSecond}"
+            | Error e ->
+                assertCheck "pagination_max_items_strict_cap" false $"{e.Code}: {e.Message}"
+
+            // -----------------------------------------------------------------
+            // 4. Exact-Reason Negative Controls
+            // -----------------------------------------------------------------
+            // 4a. Unknown parameter -> EXIT_USAGE_ERROR (2) naming parameter, 0 bytes sent
+            let mutable sendCalledUnknown = 0
+            let countingSend (r: HttpRequest) : Result<HttpResponse, HttpError> =
+                sendCalledUnknown <- sendCalledUnknown + 1
+                tlsSend r
+            let unkReq : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-test-001" }; { Key = "bogus_mystery_flag"; Value = "123" } ]
+                    BaseUrlOverride = Some baseUrl
+            }
+            match executeOperation cat unkReq countingSend posixSleepMs posixRealtimeNowSec (fun _ -> ()) with
+            | Error e ->
+                assertCheck "neg_unknown_param_exact_reason"
+                    (e.ExitClass = ExitUsageError && exitClassToCode e.ExitClass = 2 && strContains e.Message "bogus_mystery_flag" && sendCalledUnknown = 0)
+                    $"exit={exitClassToCode e.ExitClass} code={e.Code} sends={sendCalledUnknown}"
+            | Ok _ ->
+                assertCheck "neg_unknown_param_exact_reason" false "unexpectedly succeeded with unknown param"
+
+            // 4b. `x-forge-require-confirmation`: BOTH `Confirmed=false` AND `Confirmed=true, ConfirmToken=""` MUST fail closed (0 sends)!
+            let confirmOpId = findFirstOpWithFlag cat OP_FLAG_CONFIRM
+            if confirmOpId < 0 then
+                assertCheck "neg_confirm_required_prewire" false "no OP_FLAG_CONFIRM op found"
+            else
+                let mutable confirmSends = 0
+                let countConfirmSend (r: HttpRequest) : Result<HttpResponse, HttpError> =
+                    confirmSends <- confirmSends + 1
+                    tlsSend r
+                let cfReq1 : ExecuteRequest = {
+                    (defaultExecuteRequest confirmOpId apiCred) with
+                        Confirmed = false
+                        BaseUrlOverride = Some baseUrl
+                }
+                let cfReq2 : ExecuteRequest = {
+                    (defaultExecuteRequest confirmOpId apiCred) with
+                        Confirmed = true
+                        ConfirmToken = ""
+                        BaseUrlOverride = Some baseUrl
+                }
+                let r1 = executeOperation cat cfReq1 countConfirmSend posixSleepMs posixRealtimeNowSec (fun _ -> ())
+                let r2 = executeOperation cat cfReq2 countConfirmSend posixSleepMs posixRealtimeNowSec (fun _ -> ())
+                let okConfirm =
+                    confirmSends = 0 &&
+                    (match r1 with | Error e -> e.ExitClass = ExitUsageError && e.Code = "CONFIRMATION_REQUIRED" | Ok _ -> false) &&
+                    (match r2 with | Error e -> e.ExitClass = ExitUsageError && e.Code = "CONFIRMATION_REQUIRED" | Ok _ -> false)
+                assertCheck "neg_confirm_required_prewire" okConfirm $"opDense={confirmOpId} bothRejected=true sends={confirmSends}"
+
+            // 4c. Untrusted third-party / cleartext BaseUrlOverride MUST fail closed pre-wire (0 sends)!
+            let mutable evilSends = 0
+            let countEvilSend (r: HttpRequest) : Result<HttpResponse, HttpError> =
+                evilSends <- evilSends + 1
+                tlsSend r
+            let evilHttpReq : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-test-001" } ]
+                    BaseUrlOverride = Some "http://evil.example.com/client/v4"
+            }
+            let evilHttpsReq : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-test-001" } ]
+                    BaseUrlOverride = Some "https://evil.example.com/client/v4"
+            }
+            let e1 = executeOperation cat evilHttpReq countEvilSend posixSleepMs posixRealtimeNowSec (fun _ -> ())
+            let e2 = executeOperation cat evilHttpsReq countEvilSend posixSleepMs posixRealtimeNowSec (fun _ -> ())
+            let okEvil =
+                evilSends = 0 &&
+                (match e1 with | Error e -> e.ExitClass = ExitAuthError && e.Code = "INSECURE_CLEARTEXT_ENDPOINT" | Ok _ -> false) &&
+                (match e2 with | Error e -> e.ExitClass = ExitAuthError && e.Code = "UNTRUSTED_CREDENTIAL_ENDPOINT" | Ok _ -> false)
+            assertCheck "neg_untrusted_and_cleartext_endpoint_refused" okEvil $"evilSends={evilSends}"
+
+            // 4d. Credentials file permissions: 0600 accepted, 0644 refused, 01600 sticky-bit refused, symlink refused
+            if credGoodPath.Length > 0 && credBadPath.Length > 0 then
+                match posixReadSecretFile0600 credGoodPath with
+                | Ok content ->
+                    let tokOpt = parseCredFileValue content "CLOUDFLARE_API_TOKEN"
+                    let okGood = match tokOpt with | Some t -> t = "file-secret-0600-token" | None -> false
+                    assertCheck "creds_0600_accepted" okGood "0600 regular credentials file parsed (st_dev/st_ino + 07777 verified)"
+                | Error e ->
+                    assertCheck "creds_0600_accepted" false $"0600 file rejected: {e.Code} {e.Message}"
+
+                match posixReadSecretFile0600 credBadPath with
+                | Error e ->
+                    assertCheck "neg_creds_0644_refused"
+                        (e.ExitClass = ExitAuthError && exitClassToCode e.ExitClass = 3 && e.Code = "CRED_FILE_BAD_PERMS" && strContains e.Message "0644")
+                        $"exit={exitClassToCode e.ExitClass} code={e.Code}"
+                | Ok _ ->
+                    assertCheck "neg_creds_0644_refused" false "0644 credentials file accepted!"
+
+            if credStickyPath.Length > 0 then
+                match posixReadSecretFile0600 credStickyPath with
+                | Error e ->
+                    assertCheck "neg_creds_01600_special_bits_refused"
+                        (e.ExitClass = ExitAuthError && e.Code = "CRED_FILE_BAD_PERMS" && strContains e.Message "1600")
+                        $"code={e.Code} msg={e.Message}"
+                | Ok _ ->
+                    assertCheck "neg_creds_01600_special_bits_refused" false "01600 sticky-bit credentials file accepted!"
+
+            if credSymPath.Length > 0 then
+                match posixReadSecretFile0600 credSymPath with
+                | Error e ->
+                    assertCheck "neg_creds_symlink_refused"
+                        (e.ExitClass = ExitAuthError && e.Code = "CRED_FILE_NOT_REGULAR")
+                        $"exit={exitClassToCode e.ExitClass} code={e.Code}"
+                | Ok _ ->
+                    assertCheck "neg_creds_symlink_refused" false "symlink credentials file accepted!"
+
+            // 4e. LIVE SEND-PATH x-sensitive redaction with URL-reserved characters (`abc+def/ghi=`)!
+            //     Dispatches an ACTUAL loopback TLS request, receives HTTP 200, and verifies NEITHER raw NOR
+            //     percent-encoded `abc%2Bdef%2Fghi%3D` NOR bearer token appears in ANY emitted event!
+            let (sensOpId, sensParamName) = findOpWithSensitiveParam cat
+            let sensRawVal = "abc+def/ghi=secret99"
+            let sensEncVal = "abc%2Bdef%2Fghi%3Dsecret99"
+            if sensOpId >= 0 then
+                match getOpInfo cat sensOpId with
+                | Ok sOpInfo ->
+                    match getOpParams cat sOpInfo with
+                    | Ok sParams ->
+                        // Supply all required path/query/header params + the sensitive param with URL-reserved chars
+                        let mutable argCnt = 1
+                        let mutable sp = 0
+                        while sp < sParams.Length do
+                            if sParams.[sp].Required && sParams.[sp].Location <> PARAM_BODY_MEDIA && sParams.[sp].Name <> sensParamName then
+                                argCnt <- argCnt + 1
+                            sp <- sp + 1
+                        let sArgs : KeyValueArg array = Array.create argCnt { Key = ""; Value = "" }
+                        sArgs.[0] <- { Key = sensParamName; Value = sensRawVal }
+                        let mutable outI = 1
+                        sp <- 0
+                        while sp < sParams.Length do
+                            if sParams.[sp].Required && sParams.[sp].Location <> PARAM_BODY_MEDIA && sParams.[sp].Name <> sensParamName then
+                                sArgs.[outI] <- { Key = sParams.[sp].Name; Value = "acct-sens-live" }
+                                outI <- outI + 1
+                            sp <- sp + 1
+                        let mutable sensLeaked = false
+                        let mutable diagSawDispatch = false
+                        let mutable sawResultEv = false
+                        let checkLiveSensEvent (ev: CloudEdgeEvent) : unit =
+                            let checkStr (s: string) : unit =
+                                if strContains s sensRawVal || strContains s sensEncVal || strContains s secretToken then
+                                    sensLeaked <- true
+                            match ev with
+                            | EvStarted (a, b, c) -> checkStr a; checkStr b; checkStr c
+                            | EvDiagnostic (catS, msg) ->
+                                if catS = "http" then diagSawDispatch <- true
+                                checkStr msg
+                            | EvPageInfo pi -> checkStr pi.Cursor
+                            | EvResult (_, body) -> sawResultEv <- true; checkStr body
+                            | EvError e -> checkStr e.Code; checkStr e.Message; checkStr e.Detail
+                            | EvProgress _ -> ()
+                        let liveSensReq : ExecuteRequest = {
+                            (defaultExecuteRequest sensOpId apiCred) with
+                                Params = sArgs
+                                BaseUrlOverride = Some baseUrl
+                        }
+                        match executeOperation cat liveSensReq tlsSend posixSleepMs posixRealtimeNowSec checkLiveSensEvent with
+                        | Ok _ ->
+                            assertCheck "live_send_x_sensitive_url_encoded_redacted"
+                                (diagSawDispatch && sawResultEv && not sensLeaked)
+                                $"op={sensOpId} param={sensParamName} diagDispatch={diagSawDispatch} resultEv={sawResultEv} leaked={sensLeaked}"
+                        | Error e ->
+                            assertCheck "live_send_x_sensitive_url_encoded_redacted" false $"live request failed: {e.Code} {e.Message}"
+                    | Error e ->
+                        assertCheck "live_send_x_sensitive_url_encoded_redacted" false e.Message
+                | Error e ->
+                    assertCheck "live_send_x_sensitive_url_encoded_redacted" false e.Message
+            else
+                assertCheck "live_send_x_sensitive_url_encoded_redacted" false "no x-sensitive param op found"
+
+            // -----------------------------------------------------------------
+            // 5. Fault-Injection Negative Controls (Real Loopback TLS 1.3 Server)
+            // -----------------------------------------------------------------
+            let testEnvelopeFault (label: string) (faultPath: string) (expectedCode: string) : unit =
+                match executeRawApi Get faultPath RealmApiToken apiCred None (Array.create 0 { Name = ""; Value = "" }) ENV_CLOUDFLARE false (Some baseUrl) 10000 1048576 tlsSend posixSleepMs posixRealtimeNowSec (fun _ -> ()) with
+                | Error e ->
+                    assertCheck label
+                        (e.ExitClass = ExitApiError && exitClassToCode e.ExitClass = 1 && (expectedCode.Length = 0 || e.Code = expectedCode))
+                        $"exit={exitClassToCode e.ExitClass} code={e.Code} http={e.HttpStatus}"
+                | Ok _ ->
+                    assertCheck label false $"2xx fault {faultPath} returned Ok instead of EXIT_API_ERROR (1)!"
+
+            testEnvelopeFault "fault_2xx_success_false" "/fault/200-success-false" "CF_10000"
+            testEnvelopeFault "fault_2xx_missing_success" "/fault/200-missing-success" "CF_MISSING_SUCCESS"
+            testEnvelopeFault "fault_2xx_non_bool_success" "/fault/200-non-bool-success" "CF_NON_BOOL_SUCCESS"
+            testEnvelopeFault "fault_2xx_malformed_json" "/fault/200-malformed-json" "CF_MALFORMED_JSON"
+
+            // 5b. Pre-wire Realm Mismatch (0 bytes sent)
+            let pagesJwtOp = findFirstOpWithRealm cat REALM_PAGES_UPLOAD_JWT
+            let mutable realmMismatchSends = 0
+            let countRealmSend (r: HttpRequest) : Result<HttpResponse, HttpError> =
+                realmMismatchSends <- realmMismatchSends + 1
+                tlsSend r
+            if pagesJwtOp < 0 then
+                assertCheck "fault_realm_mismatch_api_on_jwt" false "no REALM_PAGES_UPLOAD_JWT op"
+            else
+                let rmReq1 : ExecuteRequest = { (defaultExecuteRequest pagesJwtOp apiCred) with BaseUrlOverride = Some baseUrl }
+                match executeOperation cat rmReq1 countRealmSend posixSleepMs posixRealtimeNowSec (fun _ -> ()) with
+                | Error e ->
+                    assertCheck "fault_realm_mismatch_api_on_jwt"
+                        (e.ExitClass = ExitAuthError && exitClassToCode e.ExitClass = 3 && e.Code = "AUTH_REALM_MISMATCH" && realmMismatchSends = 0)
+                        $"op={pagesJwtOp} exit={exitClassToCode e.ExitClass} sends={realmMismatchSends}"
+                | Ok _ ->
+                    assertCheck "fault_realm_mismatch_api_on_jwt" false "ApiToken accepted on PagesUploadJwt route!"
+
+            let rmReq2 : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases (CredPagesUploadJwt "eyJ-fake-jwt")) with
+                    Params = [ { Key = "account_id"; Value = "acct-test-001" } ]
+                    BaseUrlOverride = Some baseUrl
+            }
+            match executeOperation cat rmReq2 countRealmSend posixSleepMs posixRealtimeNowSec (fun _ -> ()) with
+            | Error e ->
+                assertCheck "fault_realm_mismatch_jwt_on_api"
+                    (e.ExitClass = ExitAuthError && exitClassToCode e.ExitClass = 3 && e.Code = "AUTH_REALM_MISMATCH" && realmMismatchSends = 0)
+                    $"exit={exitClassToCode e.ExitClass} sends={realmMismatchSends}"
+            | Ok _ ->
+                assertCheck "fault_realm_mismatch_jwt_on_api" false "PagesUploadJwt accepted on ApiToken route!"
+
+            // 5c. Repeated pagination cursor -> aborts with EXIT_API_ERROR (1)
+            let repReq : ExecuteRequest = {
+                (defaultExecuteRequest OP_r2_list_buckets apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-repeat-cursor" } ]
+                    PaginateAll = true
+                    BaseUrlOverride = Some baseUrl
+            }
+            match executeOperation cat repReq tlsSend posixSleepMs posixRealtimeNowSec (fun _ -> ()) with
+            | Error e ->
+                assertCheck "fault_repeated_cursor_aborts"
+                    (e.ExitClass = ExitApiError && exitClassToCode e.ExitClass = 1 && e.Code = "PAGINATION_REPEATED_CURSOR")
+                    $"op={OP_r2_list_buckets} exit={exitClassToCode e.ExitClass} code={e.Code}"
+            | Ok _ ->
+                assertCheck "fault_repeated_cursor_aborts" false "repeated cursor did not fail closed!"
+
+            // 5d. HTTP 429 with `Retry-After: 1` retries (real 1s sleep) and succeeds
+            let t429_0 = posixMonotonicNowMs ()
+            let mutable slept429Ms = 0
+            let realSleepRecord (ms: int) : unit =
+                slept429Ms <- slept429Ms + ms
+                posixSleepMs ms
+            match executeRawApi Get "/fault/429-once" RealmApiToken apiCred None (Array.create 0 { Name = ""; Value = "" }) ENV_CLOUDFLARE false (Some baseUrl) 10000 1048576 tlsSend realSleepRecord posixRealtimeNowSec (fun _ -> ()) with
+            | Ok cr ->
+                let elapsedMs = posixMonotonicNowMs () - t429_0
+                assertCheck "fault_429_retry_after_1_succeeds"
+                    (cr.HttpStatus = 200 && slept429Ms >= 1000 && elapsedMs >= 950)
+                    $"status={cr.HttpStatus} sleptMs={slept429Ms} elapsedMs={elapsedMs}"
+            | Error e ->
+                assertCheck "fault_429_retry_after_1_succeeds" false $"429-once failed: {e.Code} {e.Message}"
+
+            // 5e. Persistent HTTP 429 exhausts 5 attempts -> EXIT_RATE_LIMITED (5)
+            let mutable attempts429Persist = 0
+            let mutable recordedSleepCalls = 0
+            let count429Send (r: HttpRequest) : Result<HttpResponse, HttpError> =
+                attempts429Persist <- attempts429Persist + 1
+                tlsSend r
+            let fastSleepRecord (ms: int) : unit =
+                if ms > 0 then recordedSleepCalls <- recordedSleepCalls + 1
+            match executeRawApi Get "/fault/429-always" RealmApiToken apiCred None (Array.create 0 { Name = ""; Value = "" }) ENV_CLOUDFLARE false (Some baseUrl) 10000 1048576 count429Send fastSleepRecord posixRealtimeNowSec (fun _ -> ()) with
+            | Error e ->
+                assertCheck "fault_429_persistent_exhausts_5"
+                    (e.ExitClass = ExitRateLimited && exitClassToCode e.ExitClass = 5 && attempts429Persist = 5 && recordedSleepCalls = 4)
+                    $"exit={exitClassToCode e.ExitClass} attempts={attempts429Persist} sleeps={recordedSleepCalls}"
+            | Ok _ ->
+                assertCheck "fault_429_persistent_exhausts_5" false "persistent 429 succeeded!"
+
+            // 5f. Non-idempotent POST (D1 `/query`) receiving HTTP 503 NEVER retries — EVEN with allowIdempotentPost=true!
+            let mutable d1PostAttempts = 0
+            let countD1PostSend (r: HttpRequest) : Result<HttpResponse, HttpError> =
+                d1PostAttempts <- d1PostAttempts + 1
+                tlsSend r
+            match executeRawApi Post "/accounts/acct-test-001/d1/database/db1/query" RealmApiToken apiCred (Some "{\"sql\":\"INSERT INTO t VALUES(1)\"}") (Array.create 0 { Name = ""; Value = "" }) ENV_CLOUDFLARE true (Some baseUrl) 10000 1048576 countD1PostSend fastSleepRecord posixRealtimeNowSec (fun _ -> ()) with
+            | Error e ->
+                assertCheck "fault_503_d1_query_never_retries_even_with_flag"
+                    (d1PostAttempts = 1 && e.ExitClass = ExitApiError && e.HttpStatus = 503)
+                    $"attempts={d1PostAttempts} http={e.HttpStatus} exit={exitClassToCode e.ExitClass}"
+            | Ok _ ->
+                assertCheck "fault_503_d1_query_never_retries_even_with_flag" false "503 POST unexpectedly succeeded"
+
+            // 5g. Idempotent GET on 503 retries and succeeds
+            let mutable get503Attempts = 0
+            let countGet503Send (r: HttpRequest) : Result<HttpResponse, HttpError> =
+                get503Attempts <- get503Attempts + 1
+                tlsSend r
+            match executeRawApi Get "/fault/503-get-once" RealmApiToken apiCred None (Array.create 0 { Name = ""; Value = "" }) ENV_CLOUDFLARE false (Some baseUrl) 10000 1048576 countGet503Send fastSleepRecord posixRealtimeNowSec (fun _ -> ()) with
+            | Ok cr ->
+                assertCheck "fault_503_idempotent_get_retries" (cr.HttpStatus = 200 && get503Attempts = 2) $"status={cr.HttpStatus} attempts={get503Attempts}"
+            | Error e ->
+                assertCheck "fault_503_idempotent_get_retries" false $"failed: {e.Code} {e.Message}"
+
+            // 5h. Empty-page pagination termination
+            let epReq : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-empty-page" } ]
+                    PaginateAll = true
+                    BaseUrlOverride = Some baseUrl
+            }
+            match executeOperation cat epReq tlsSend posixSleepMs posixRealtimeNowSec (fun _ -> ()) with
+            | Ok res ->
+                assertCheck "pagination_empty_page_terminates" (res.Pages.Length = 2 && res.TotalItems = 1) $"pages={res.Pages.Length} totalItems={res.TotalItems}"
+            | Error e ->
+                assertCheck "pagination_empty_page_terminates" false $"{e.Code}: {e.Message}"
+
+            // -----------------------------------------------------------------
+            // 6. Cryptographic KATs, All 3 RFC 9110 HTTP-Dates, Request Assembly & Credential Precedence
+            // -----------------------------------------------------------------
+            let nowFixed = 1797076800 // 2026-12-12 12:00:00 UTC
+            let imfMs = parseRetryAfterMs "Sat, 12 Dec 2026 12:00:07 GMT" nowFixed
+            let rfc850Ms = parseRetryAfterMs "Saturday, 12-Dec-26 12:00:09 GMT" nowFixed
+            let asctimeMs = parseRetryAfterMs "Sat Dec 12 12:00:11 2026" nowFixed
+            let cappedMs = computeBackoffDelayMs 1 (parseRetryAfterMs "999" nowFixed) 42
+            assertCheck "retry_after_all_three_http_dates_and_cap"
+                (imfMs = 7000 && rfc850Ms = 9000 && asctimeMs = 11000 && cappedMs = 30000)
+                $"imf={imfMs}ms rfc850={rfc850Ms}ms asctime={asctimeMs}ms cap={cappedMs}ms"
+
+            // Exact independent Python-verified RFC 1321 MD5 + AWS SigV4 KAT (unsorted query WITH comma: `fields=a,b&b=2&a=1` -> `a=1&b=2&fields=a%2Cb`)
+            let r2Payload = fdStrToBytes "hello-r2"
+            let md5Res = computeR2ContentMd5Hex r2Payload
+            let sigRes = signR2Request "PUT" "acct1.r2.cloudflarestorage.com" "/my-bucket/hello.txt?fields=a,b&b=2&a=1" r2Payload "AKIAEXAMPLE" "SECRETKEYEXAMPLE" "auto" 1700000000
+            let expectedMd5 = "afe57ab85434c521040c55cdc74b9098"
+            let expectedPayloadSha = "1fe42ffbee596f33cb1a2be061f32da1b403c04e4f02239a6f06c3db010412f0"
+            let expectedSig = "60ffd5adca49ec70588d55d29568887b64a936a8eb4c835ef340c3cc5f9ba4a5"
+            let r2Ok =
+                match md5Res, sigRes with
+                | Ok md5Hex, Ok hdrs ->
+                    md5Hex = expectedMd5 && hdrs.Length = 3 &&
+                    hdrs.[0].Name = "x-amz-date" && hdrs.[0].Value = "20231114T221320Z" &&
+                    hdrs.[1].Name = "x-amz-content-sha256" && hdrs.[1].Value = expectedPayloadSha &&
+                    hdrs.[2].Name = "Authorization" &&
+                    hdrs.[2].Value = $"AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20231114/auto/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={expectedSig}"
+                | _ -> false
+            assertCheck "r2_sigv4_and_md5_exact_kat" r2Ok "exact 32-hex MD5 + canonical comma-encoded sorted-query 64-hex AWS4-HMAC-SHA256 signature verified"
+
+            // Additional Cycle 3 discriminating controls:
+            // (a) SigV4 Authorization header redaction does NOT stop at `;` (signature fully scrubbed!)
+            let sigV4Line = $"Authorization: AWS4-HMAC-SHA256 Credential=AKIA/2026/auto/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={expectedSig}"
+            let scrubbedSigV4 = redactSecrets sigV4Line (Array.create 0 "")
+            assertCheck "redact_sigv4_header_past_semicolon"
+                (not (strContains scrubbedSigV4 expectedSig) && not (strContains scrubbedSigV4 "SignedHeaders") && scrubbedSigV4 = "Authorization: [REDACTED]")
+                $"scrubbed='{scrubbedSigV4}'"
+
+            // (b) Recursive nested sensitive body field redaction
+            let nestedSecBuf : string array = Array.create 8 ""
+            let nestedSecCnt : int array = Array.zeroCreate 1
+            let collected = ceCollectSensitiveBodySecrets "{\"auth\":{\"secret\":\"nested-ultra-secret-42\"}}" (Array.create 0 { Name = ""; Required = false; Sensitive = false; Binary = false; TargetSchemaId = (-1); TargetKind = 0 }) nestedSecBuf nestedSecCnt
+            let snapNested = ceSnapshotSecrets collected nestedSecCnt.[0]
+            let scrubbedNested = redactSecrets "echo nested-ultra-secret-42" snapNested
+            assertCheck "redact_nested_body_secret" (not (strContains scrubbedNested "nested-ultra-secret-42") && strContains scrubbedNested "[REDACTED]") $"scrubbed='{scrubbedNested}'"
+
+            // (c) RFC 850 exact-second 50-year sliding window (including cross-century 2050 -> 2100 equality!):
+            //     At 2026-12-12 12:00:00 UTC: `12-Dec-76 12:00:00` -> 2076; `12-Dec-76 12:00:01` -> 1976.
+            //     At 2050-01-01 00:00:00 UTC (2524608000): `01-Jan-00 00:00:00` -> 2100 (4102444800), NOT 2000!
+            let rfc850Exact50 = parseHttpDateEpochSecAt "Sat, 12-Dec-76 12:00:00 GMT" nowFixed
+            let rfc850Past50 = parseHttpDateEpochSecAt "Sat, 12-Dec-76 12:00:01 GMT" nowFixed
+            let rfc850CrossCentury = parseHttpDateEpochSecAt "Friday, 01-Jan-00 00:00:00 GMT" 2524608000
+            assertCheck "retry_rfc850_50yr_sliding_window"
+                (rfc850Exact50 = 3375000000 && rfc850Past50 < nowFixed && rfc850CrossCentury = 4102444800)
+                $"exact50={rfc850Exact50} past50={rfc850Past50} cross2100={rfc850CrossCentury}"
+
+            // (c2) Strict DNS per-label validation, BaseUrlOverride space rejection, & raw API whitespace path rejection
+            let badLabelHost = ceIsValidHostName "-a.example"
+            let badBasePathUrl =
+                match parseEndpointUrl "https://localhost:8443/bad path" with
+                | Error e -> e.ExitClass = ExitUsageError && e.Code = "INVALID_ENDPOINT_URL"
+                | Ok _ -> false
+            let rawSpaceErr =
+                match executeRawApi Get "/bad path" RealmApiToken apiCred None (Array.create 0 { Name = ""; Value = "" }) ENV_CLOUDFLARE false (Some baseUrl) 10000 1048576 countingSend fastSleepRecord posixRealtimeNowSec (fun _ -> ()) with
+                | Error e -> e.ExitClass = ExitUsageError && e.Code = "INVALID_API_PATH"
+                | Ok _ -> false
+            assertCheck "neg_dns_label_and_raw_path_whitespace" (not badLabelHost && badBasePathUrl && rawSpaceErr) $"badLabelHost={badLabelHost} badBasePath={badBasePathUrl} rawSpaceErr={rawSpaceErr}"
+
+            // (c3) Required-body & root-kind validation:
+            //      - absent required body -> MISSING_REQUIRED_BODY
+            //      - array `[]` on object schema -> INVALID_BODY_KIND
+            //      - array `[]` on required non-object (array) schema -> Ok ()!
+            let emptyProps : SchemaPropInfo array = Array.create 0 { Name = ""; Required = false; Sensitive = false; Binary = false; TargetSchemaId = (-1); TargetKind = 0 }
+            let emptyReqBodyErr =
+                match ceValidateRequiredBodyFields "" emptyProps true true "test-op" with
+                | Error e -> e.ExitClass = ExitUsageError && e.Code = "MISSING_REQUIRED_BODY"
+                | Ok _ -> false
+            let arrayObjBodyErr =
+                match ceValidateRequiredBodyFields "[]" emptyProps false true "test-op" with
+                | Error e -> e.ExitClass = ExitUsageError && e.Code = "INVALID_BODY_KIND"
+                | Ok _ -> false
+            let arrayReqBodyOk =
+                match ceValidateRequiredBodyFields "[]" emptyProps true false "test-arr-op" with
+                | Ok () -> true
+                | Error _ -> false
+            assertCheck "neg_required_and_non_object_body" (emptyReqBodyErr && arrayObjBodyErr && arrayReqBodyOk) $"empty={emptyReqBodyErr} objArrErr={arrayObjBodyErr} reqArrOk={arrayReqBodyOk}"
+
+            // (d) BM25 log approximation strictly monotonic across power-of-2 boundary (`ln(1999) <= ln(2000)`)
+            let ln1999 = ceFixedLnX1000 1999
+            let ln2000 = ceFixedLnX1000 2000
+            let ln1500 = ceFixedLnX1000 1500
+            assertCheck "bm25_ln_monotonic_and_accurate" (ln1999 <= ln2000 && ln1999 = 692 && ln2000 = 693 && ln1500 >= 404 && ln1500 <= 406) $"ln1500={ln1500} ln1999={ln1999} ln2000={ln2000}"
+
+            // (e) R2 `result.buckets[]` truncation under MaxItems = 1
+            let r2BucketsJson = "{\"success\":true,\"result\":{\"buckets\":[{\"name\":\"b1\"},{\"name\":\"b2\"}]}}"
+            let truncR2 = ceTruncateResultJson r2BucketsJson 1
+            assertCheck "pagination_r2_buckets_truncation" (strContains truncR2 "\"b1\"" && not (strContains truncR2 "\"b2\"")) $"trunc={truncR2}"
+
+            // (f) Stalled-page guard aborts BEFORE emitting duplicate page 2 (`PAGINATION_STALLED_PAGE`)
+            let mutable stalledEvResults = 0
+            let stallReq : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-stalled-page" } ]
+                    PaginateAll = true
+                    BaseUrlOverride = Some baseUrl
+            }
+            match executeOperation cat stallReq tlsSend posixSleepMs posixRealtimeNowSec (fun ev ->
+                match ev with | EvResult _ -> stalledEvResults <- stalledEvResults + 1 | _ -> ()) with
+            | Error e ->
+                assertCheck "fault_stalled_page_aborts_before_dup_emit"
+                    (e.ExitClass = ExitApiError && e.Code = "PAGINATION_STALLED_PAGE" && stalledEvResults = 1)
+                    $"code={e.Code} emittedResults={stalledEvResults}"
+            | Ok _ ->
+                assertCheck "fault_stalled_page_aborts_before_dup_emit" false "stalled page did not abort!"
+
+            // (g) executeRawApi enforces explicit expectedRealm pre-wire (0 sends on mismatch!)
+            let mutable rawRmSends = 0
+            let countRawRm (r: HttpRequest) : Result<HttpResponse, HttpError> =
+                rawRmSends <- rawRmSends + 1
+                tlsSend r
+            match executeRawApi Get "/fault/200-success-false" RealmPagesUploadJwt apiCred None (Array.create 0 { Name = ""; Value = "" }) ENV_CLOUDFLARE false (Some baseUrl) 10000 1048576 countRawRm fastSleepRecord posixRealtimeNowSec (fun _ -> ()) with
+            | Error e ->
+                assertCheck "neg_raw_api_realm_mismatch_prewire" (e.ExitClass = ExitAuthError && e.Code = "AUTH_REALM_MISMATCH" && rawRmSends = 0) $"sends={rawRmSends} code={e.Code}"
+            | Ok _ ->
+                assertCheck "neg_raw_api_realm_mismatch_prewire" false "executeRawApi allowed realm mismatch!"
+
+            // (h) Multipart on non-multipart operation fails closed pre-wire
+            let mpNonMpReq : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-test-001" } ]
+                    MultipartParts = [ { FieldName = "f"; FileName = Some "a.bin"; ContentType = None; Data = fdStrToBytes "abc" } ]
+                    BaseUrlOverride = Some baseUrl
+            }
+            match executeOperation cat mpNonMpReq countingSend posixSleepMs posixRealtimeNowSec (fun _ -> ()) with
+            | Error e ->
+                assertCheck "neg_multipart_on_non_multipart_op" (e.ExitClass = ExitUsageError && e.Code = "MULTIPART_NOT_SUPPORTED_FOR_OP") $"code={e.Code}"
+            | Ok _ ->
+                assertCheck "neg_multipart_on_non_multipart_op" false "multipart accepted on GET op!"
+
+            // `--set` positive + negative (traversing array MUST fail closed, never overwrite array with object!)
+            match ceApplyAllSetPatches "{\"name\":\"old\"}" [ { Key = "/name"; Value = "new-db" }; { Key = "/nested/count"; Value = "42" }; { Key = "/nested/enabled"; Value = "true" } ] with
+            | Ok patched ->
+                let okPatch = strContains patched "\"name\":\"new-db\"" && strContains patched "\"count\":42" && strContains patched "\"enabled\":true"
+                assertCheck "set_json_pointer_patch" okPatch $"patched={patched}"
+            | Error e ->
+                assertCheck "set_json_pointer_patch" false e.Message
+
+            match ceApplyAllSetPatches "{\"arr\":[1,2]}" [ { Key = "/arr/foo"; Value = "bar" } ] with
+            | Error e ->
+                assertCheck "neg_set_pointer_through_array_fails_closed"
+                    (e.ExitClass = ExitUsageError && e.Code = "SET_INTERMEDIATE_NOT_OBJECT")
+                    $"code={e.Code}"
+            | Ok p ->
+                assertCheck "neg_set_pointer_through_array_fails_closed" false $"array silently overwritten: {p}"
+
+            // Flat SCHEMA_OBJECT rejects JSON scalar
+            match ceFormatJsonScalarForKind "123" SCHEMA_OBJECT "settings" with
+            | Error e ->
+                assertCheck "neg_flat_object_scalar_rejected" (e.ExitClass = ExitUsageError && e.Code = "INVALID_PARAM_TYPE") $"code={e.Code}"
+            | Ok _ ->
+                assertCheck "neg_flat_object_scalar_rejected" false "scalar accepted for SCHEMA_OBJECT!"
+
+            // Multipart + --body conflict fails closed
+            let mpPart : MultipartPart = { FieldName = "f"; FileName = Some "a.bin"; ContentType = None; Data = fdStrToBytes "abc" }
+            let mpConflictReq : ExecuteRequest = {
+                (defaultExecuteRequest OP_d1_list_databases apiCred) with
+                    Params = [ { Key = "account_id"; Value = "acct-test-001" } ]
+                    RawBodyJson = Some "{}"
+                    MultipartParts = [ mpPart ]
+                    BaseUrlOverride = Some baseUrl
+            }
+            match executeOperation cat mpConflictReq countingSend posixSleepMs posixRealtimeNowSec (fun _ -> ()) with
+            | Error e ->
+                assertCheck "neg_multipart_body_conflict" (e.ExitClass = ExitUsageError && e.Code = "MULTIPART_BODY_CONFLICT") $"code={e.Code}"
+            | Ok _ ->
+                assertCheck "neg_multipart_body_conflict" false "multipart + --body silently accepted!"
+
+            // Credential loader precedence: Tier 1 (--token-env) + Tier 1 unset no-fallback + default $HOME/.config/clef-cloud/credentials!
+            match loadApiTokenCredential (Some "CLOUDEDGE_TEST_ENV_TOKEN") None with
+            | Ok (CredApiToken tok, src) ->
+                assertCheck "creds_loader_token_env_tier1" (tok = "env-override-token-777" && src = "env:CLOUDEDGE_TEST_ENV_TOKEN") $"src={src}"
+            | _ -> assertCheck "creds_loader_token_env_tier1" false "tier 1 failed"
+
+            match loadApiTokenCredential (Some "CLOUDEDGE_DEFINITELY_UNSET_TEST_VAR_999") (Some credGoodPath) with
+            | Error e ->
+                assertCheck "neg_token_env_unset_no_fallback" (e.ExitClass = ExitAuthError && e.Code = "AUTH_ENV_UNSET") $"code={e.Code}"
+            | Ok _ -> assertCheck "neg_token_env_unset_no_fallback" false "explicit --token-env silently fell back!"
+
+            // Default `$HOME/.config/clef-cloud/credentials` (credFileOverride = None!)
+            match loadApiTokenCredential None None with
+            | Ok (CredApiToken tok, src) ->
+                assertCheck "creds_loader_default_home_0600_tier3" (tok = "home-default-0600-token" && strContains src "/.config/clef-cloud/credentials") $"src={src}"
+            | Ok _ -> assertCheck "creds_loader_default_home_0600_tier3" false "unexpected realm"
+            | Error e -> assertCheck "creds_loader_default_home_0600_tier3" false $"{e.Code}: {e.Message}"
+
+            // OP_FLAG_BODY_ONLY rejects flat body flag pre-wire (0 sends)
+            let bodyOnlyOp = findFirstOpWithFlag cat OP_FLAG_BODY_ONLY
+            if bodyOnlyOp >= 0 then
+                match getOpInfo cat bodyOnlyOp with
+                | Ok info ->
+                    match getOpBodyProps cat info with
+                    | Ok boProps when boProps.Length > 0 ->
+                        let mutable boSends = 0
+                        let countBoSend (r: HttpRequest) : Result<HttpResponse, HttpError> =
+                            boSends <- boSends + 1
+                            tlsSend r
+                        let boReq : ExecuteRequest = {
+                            (defaultExecuteRequest bodyOnlyOp apiCred) with
+                                Params = [ { Key = boProps.[0].Name; Value = "flat-attempt" } ]
+                                BaseUrlOverride = Some baseUrl
+                        }
+                        match executeOperation cat boReq countBoSend posixSleepMs posixRealtimeNowSec (fun _ -> ()) with
+                        | Error e ->
+                            assertCheck "neg_body_only_flat_flag_refused"
+                                (e.ExitClass = ExitUsageError && e.Code = "BODY_ONLY_REQUIRED" && boSends = 0)
+                                $"op={bodyOnlyOp} prop={boProps.[0].Name} sends={boSends}"
+                        | Ok _ ->
+                            assertCheck "neg_body_only_flat_flag_refused" false "OP_FLAG_BODY_ONLY accepted flat flag!"
+                    | _ -> ()
+                | Error _ -> ()
+
+            closeCatalog cat
+            Console.writeln $"SUMMARY passed={passed} failed={failed}"
+            if failed = 0 then 0 else 1

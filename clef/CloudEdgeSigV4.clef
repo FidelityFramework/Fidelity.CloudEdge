@@ -1,0 +1,273 @@
+///{ Pure-NTU Clef HMAC-SHA256, AWS SigV4 request signing for Cloudflare R2 S3-compatible routes,
+     and single-part R2 ETag MD5 helper (over Fidelity.Cryptography.Hash.Md5).
+     Zero OS/FFI/Console dependencies.
+}///
+module Fidelity.CloudEdge.SigV4
+
+open Fidelity.Data.SpanScanner
+open Farscape.OpenApi.Types
+open Fidelity.Cryptography.Hash.Md5
+open Fidelity.Platform.Http.Types
+open Fidelity.CloudEdge.Contracts
+
+let literal HMAC_BLOCK_BYTES = 64
+
+let hmacSha256Bytes (key: int array) (keyLen: int) (msg: int array) (msgLen: int) : int array =
+    let kBlock : int array = Array.zeroCreate HMAC_BLOCK_BYTES
+    if keyLen > HMAC_BLOCK_BYTES then
+        let ctxK = sha256Init ()
+        sha256UpdateSlice ctxK key 0 keyLen
+        let kh = sha256FinalBytes ctxK
+        let mutable i = 0
+        while i < 32 do kBlock.[i] <- kh.[i]; i <- i + 1
+    else
+        let mutable i = 0
+        while i < keyLen do kBlock.[i] <- key.[i] &&& 255; i <- i + 1
+
+    let iPad : int array = Array.zeroCreate HMAC_BLOCK_BYTES
+    let oPad : int array = Array.zeroCreate HMAC_BLOCK_BYTES
+    let mutable j = 0
+    while j < HMAC_BLOCK_BYTES do
+        iPad.[j] <- (kBlock.[j] ^^^ 0x36) &&& 255
+        oPad.[j] <- (kBlock.[j] ^^^ 0x5C) &&& 255
+        j <- j + 1
+
+    let innerCtx = sha256Init ()
+    sha256UpdateSlice innerCtx iPad 0 HMAC_BLOCK_BYTES
+    sha256UpdateSlice innerCtx msg 0 msgLen
+    let innerHash = sha256FinalBytes innerCtx
+
+    let outerCtx = sha256Init ()
+    sha256UpdateSlice outerCtx oPad 0 HMAC_BLOCK_BYTES
+    sha256UpdateSlice outerCtx innerHash 0 32
+    sha256FinalBytes outerCtx
+
+let hmacSha256Str (key: int array) (keyLen: int) (msg: string) : int array =
+    let mBytes = fdStrToBytes msg
+    hmacSha256Bytes key keyLen mBytes mBytes.Length
+
+let hmacSha256Hex (keyStr: string) (msgStr: string) : string =
+    let kb = fdStrToBytes keyStr
+    let mb = fdStrToBytes msgStr
+    let mac = hmacSha256Bytes kb kb.Length mb mb.Length
+    oaBytesToHex mac 32
+
+let computeR2ContentMd5Hex (payload: int array) : Result<string, CloudEdgeError> =
+    match Md5.hashHex payload with
+    | Ok hex -> Ok hex
+    | Error _ -> Error (mkCloudEdgeError ExitApiError "R2_MD5_FAILED" "Failed to compute MD5 digest for R2 object payload")
+
+/// Format Unix epoch seconds (UTC) into `(amzDateYYYYMMDDTHHMMSSZ, dateStampYYYYMMDD)` using Howard Hinnant's civil-from-days algorithm.
+let formatUtcIso8601Basic (unixSec: int) : string * string =
+    let secInDay = 86400
+    let days = unixSec / secInDay
+    let rem = unixSec % secInDay
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+
+    // Civil date from days since 1970-01-01
+    let z = days + 719468
+    let era = (if z >= 0 then z else z - 146096) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 then 3 else (-9))
+    let y = y0 + (if m <= 2 then 1 else 0)
+
+    let pad2 (v: int) : string =
+        let buf : int array = [ 48 + ((v / 10) % 10); 48 + (v % 10) ]
+        fdSliceToStr buf 0 2
+    let pad4 (v: int) : string =
+        let buf : int array = [ 48 + ((v / 1000) % 10); 48 + ((v / 100) % 10); 48 + ((v / 10) % 10); 48 + (v % 10) ]
+        fdSliceToStr buf 0 4
+
+    let dateStamp = (pad4 y) + (pad2 m) + (pad2 d)
+    let amzDate = dateStamp + "T" + (pad2 hh) + (pad2 mm) + (pad2 ss) + "Z"
+    (amzDate, dateStamp)
+
+let sigV4SplitPathQuery (rawPath: string) : string * string =
+    let bs = fdStrToBytes rawPath
+    let mutable qIdx = -1
+    let mutable i = 0
+    while qIdx < 0 && i < bs.Length do
+        if bs.[i] = 63 then qIdx <- i
+        i <- i + 1
+    if qIdx < 0 then (rawPath, "")
+    else
+        let p = fdSliceToStr bs 0 qIdx
+        let q = fdSliceToStr bs (qIdx + 1) (bs.Length - qIdx - 1)
+        (p, q)
+
+let sigV4StrCompare (a: string) (b: string) : int =
+    let ab = fdStrToBytes a
+    let bb = fdStrToBytes b
+    let lim = if ab.Length < bb.Length then ab.Length else bb.Length
+    let mutable i = 0
+    let mutable cmp = 0
+    while cmp = 0 && i < lim do
+        if ab.[i] < bb.[i] then cmp <- (-1)
+        elif ab.[i] > bb.[i] then cmp <- 1
+        i <- i + 1
+    if cmp <> 0 then cmp
+    elif ab.Length < bb.Length then (-1)
+    elif ab.Length > bb.Length then 1
+    else 0
+
+let sigV4HexUpper (n: int) : int =
+    let v = n &&& 15
+    if v < 10 then 48 + v else 55 + v
+
+let sigV4IsUnreserved (b: int) : bool =
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+    b = 45 || b = 46 || b = 95 || b = 126
+
+/// Canonical AWS SigV4 URI-encoding for a query component:
+/// preserves valid `%XX` escapes (uppercased) while encoding all non-unreserved chars (including `,` -> `%2C`).
+let sigV4CanonicalEncodeComponent (s: string) : string =
+    let bs = fdStrToBytes s
+    let out : int array = Array.zeroCreate (bs.Length * 3 + 4)
+    let mutable o = 0
+    let mutable i = 0
+    while i < bs.Length do
+        let b = bs.[i] &&& 255
+        if b = 37 && i + 2 < bs.Length && fdIsHexDigit bs.[i + 1] && fdIsHexDigit bs.[i + 2] then
+            let decoded = ((fdHexVal bs.[i + 1]) <<< 4) ||| (fdHexVal bs.[i + 2])
+            if sigV4IsUnreserved decoded then
+                out.[o] <- decoded; o <- o + 1
+            else
+                out.[o] <- 37
+                out.[o + 1] <- sigV4HexUpper (Bits.shrUnsigned decoded 4)
+                out.[o + 2] <- sigV4HexUpper (decoded &&& 15)
+                o <- o + 3
+            i <- i + 3
+        elif sigV4IsUnreserved b then
+            out.[o] <- b; o <- o + 1; i <- i + 1
+        else
+            out.[o] <- 37
+            out.[o + 1] <- sigV4HexUpper (Bits.shrUnsigned b 4)
+            out.[o + 2] <- sigV4HexUpper (b &&& 15)
+            o <- o + 3
+            i <- i + 1
+    fdSliceToStr out 0 o
+
+/// Sort and canonicalize raw `k=v&...` query string per AWS SigV4 (canonical URI-encoded key/value, sorted by key then value).
+let sigV4CanonicalizeQuery (rawQuery: string) : string =
+    if rawQuery.Length = 0 then ""
+    else
+        let bs = fdStrToBytes rawQuery
+        let n = bs.Length
+        let mutable pairCnt = 1
+        let mutable i = 0
+        while i < n do
+            if bs.[i] = 38 then pairCnt <- pairCnt + 1
+            i <- i + 1
+        let keys : string array = Array.create pairCnt ""
+        let vals : string array = Array.create pairCnt ""
+        let mutable cnt = 0
+        let mutable pos = 0
+        while pos <= n do
+            let start = pos
+            while pos < n && bs.[pos] <> 38 do pos <- pos + 1
+            if pos > start then
+                let mutable eqPos = (-1)
+                let mutable j = start
+                while eqPos < 0 && j < pos do
+                    if bs.[j] = 61 then eqPos <- j
+                    j <- j + 1
+                if eqPos >= 0 then
+                    keys.[cnt] <- sigV4CanonicalEncodeComponent (fdSliceToStr bs start (eqPos - start))
+                    vals.[cnt] <- sigV4CanonicalEncodeComponent (fdSliceToStr bs (eqPos + 1) (pos - eqPos - 1))
+                else
+                    keys.[cnt] <- sigV4CanonicalEncodeComponent (fdSliceToStr bs start (pos - start))
+                    vals.[cnt] <- ""
+                cnt <- cnt + 1
+            pos <- pos + 1
+        // Insertion sort by (key, val) ascending (byte-order lexicographic per AWS SigV4)
+        let mutable a = 1
+        while a < cnt do
+            let curK = keys.[a]
+            let curV = vals.[a]
+            let mutable b = a - 1
+            let mutable shifting = true
+            while shifting && b >= 0 do
+                let c = sigV4StrCompare keys.[b] curK
+                if c > 0 || (c = 0 && sigV4StrCompare vals.[b] curV > 0) then
+                    keys.[b + 1] <- keys.[b]
+                    vals.[b + 1] <- vals.[b]
+                    b <- b - 1
+                else
+                    shifting <- false
+            keys.[b + 1] <- curK
+            vals.[b + 1] <- curV
+            a <- a + 1
+        let mutable res = ""
+        let mutable k = 0
+        while k < cnt do
+            let seg = keys.[k] + "=" + vals.[k]
+            res <- if k = 0 then seg else res + "&" + seg
+            k <- k + 1
+        res
+
+/// Sign an R2 S3-compatible HTTP request with AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
+/// Returns the three SigV4 headers (`x-amz-date`, `x-amz-content-sha256`, `Authorization`)
+/// using canonical sorted query string, canonical host, URI, and SHA-256 payload hash.
+let signR2Request
+    (methodStr: string)
+    (host: string)
+    (rawPathAndQuery: string)
+    (payload: int array)
+    (accessKeyId: string)
+    (secretAccessKey: string)
+    (region: string)
+    (unixSec: int) : Result<HttpHeader array, CloudEdgeError> =
+    if accessKeyId.Length = 0 || secretAccessKey.Length = 0 then
+        Error (mkCloudEdgeError ExitAuthError "R2_SIGV4_EMPTY_KEY" "R2 SigV4 accessKeyId and secretAccessKey must be non-empty")
+    else
+        let effectiveRegion = if region.Length > 0 then region else "auto"
+        let (amzDate, dateStamp) = formatUtcIso8601Basic unixSec
+        let payloadHash = sha256HexBytes payload payload.Length
+        let (canonUri, rawQuery) = sigV4SplitPathQuery rawPathAndQuery
+        let canonQuery = sigV4CanonicalizeQuery rawQuery
+        let safeUri = if canonUri.Length > 0 then canonUri else "/"
+        let signedHeaders = "host;x-amz-content-sha256;x-amz-date"
+        let canonHeaders =
+            "host:" + (oaToLowerAscii host) + "\n" +
+            "x-amz-content-sha256:" + payloadHash + "\n" +
+            "x-amz-date:" + amzDate + "\n"
+        let canonReq =
+            methodStr + "\n" +
+            safeUri + "\n" +
+            canonQuery + "\n" +
+            canonHeaders + "\n" +
+            signedHeaders + "\n" +
+            payloadHash
+        let canonReqHash = sha256HexStr canonReq
+        let scope = dateStamp + "/" + effectiveRegion + "/s3/aws4_request"
+        let stringToSign =
+            "AWS4-HMAC-SHA256\n" +
+            amzDate + "\n" +
+            scope + "\n" +
+            canonReqHash
+
+        let kSecretStr = "AWS4" + secretAccessKey
+        let kSecretBytes = fdStrToBytes kSecretStr
+        let kDate = hmacSha256Str kSecretBytes kSecretBytes.Length dateStamp
+        let kRegion = hmacSha256Str kDate 32 effectiveRegion
+        let kService = hmacSha256Str kRegion 32 "s3"
+        let kSigning = hmacSha256Str kService 32 "aws4_request"
+        let sigBytes = hmacSha256Str kSigning 32 stringToSign
+        let sigHex = oaBytesToHex sigBytes 32
+
+        let authHeader =
+            "AWS4-HMAC-SHA256 Credential=" + accessKeyId + "/" + scope +
+            ", SignedHeaders=" + signedHeaders +
+            ", Signature=" + sigHex
+
+        let h0 : HttpHeader = { Name = "x-amz-date"; Value = amzDate }
+        let h1 : HttpHeader = { Name = "x-amz-content-sha256"; Value = payloadHash }
+        let h2 : HttpHeader = { Name = "Authorization"; Value = authHeader }
+        Ok [ h0; h1; h2 ]

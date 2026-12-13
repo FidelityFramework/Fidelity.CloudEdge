@@ -1,0 +1,1196 @@
+///{ Layer 1 `.opcat` catalog executor, event stream, request assembly (flat flags / `--body` / `--set`),
+     pre-wire realm, endpoint destination & `x-forge-require-confirmation` guards, all-event secret
+     redaction (raw + percent-encoded + `--body`/`--set` x-sensitive fields), and `Page`/`Cursor`
+     pagination with initial-page honor, `MaxItems` cap, empty-page, `total_pages`, stalled-page,
+     and repeated-cursor fail-closed guards (Fidelity.CloudEdge #1 AC 3).
+     Zero Console output, zero exceptions, zero fallbacks.
+}///
+module Fidelity.CloudEdge.Executor
+
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Json
+open Farscape.OpenApi.Types
+open Farscape.OpenApi.Emit
+open Fidelity.Platform.Http.Types
+open Fidelity.Platform.Http.Codec
+open Fidelity.CloudEdge.Contracts
+open Fidelity.CloudEdge.SigV4
+open Fidelity.CloudEdge.Envelope
+open Fidelity.CloudEdge.Retry
+open Fidelity.CloudEdge.Catalog
+
+let literal MAX_PAGINATION_PAGES = 10000
+
+type KeyValueArg = {
+    Key: string
+    Value: string
+}
+
+type ExecuteRequest = {
+    OpDenseId: int
+    Credential: CredentialMaterial
+    AccountIdForR2: string
+    Params: KeyValueArg array
+    RawBodyJson: option<string>
+    SetPatches: KeyValueArg array
+    MultipartParts: MultipartPart array
+    Confirmed: bool
+    ConfirmToken: string
+    PaginateAll: bool
+    MaxItems: int
+    AllowIdempotentPost: bool
+    BaseUrlOverride: option<string>
+    TimeoutMs: int
+    MaxResponseBytes: int
+}
+
+type ExecuteResult = {
+    OpId: string
+    Pages: ClassifiedResponse array
+    TotalItems: int
+    LastPageInfo: PageInfoData
+    AttemptsTotal: int
+}
+
+let defaultExecuteRequest (opDenseId: int) (cred: CredentialMaterial) : ExecuteRequest =
+    {
+        OpDenseId = opDenseId
+        Credential = cred
+        AccountIdForR2 = ""
+        Params = Array.create 0 { Key = ""; Value = "" }
+        RawBodyJson = None
+        SetPatches = Array.create 0 { Key = ""; Value = "" }
+        MultipartParts = Array.create 0 { FieldName = ""; FileName = None; ContentType = None; Data = Array.zeroCreate 0 }
+        Confirmed = false
+        ConfirmToken = ""
+        PaginateAll = false
+        MaxItems = 0
+        AllowIdempotentPost = false
+        BaseUrlOverride = None
+        TimeoutMs = 30000
+        MaxResponseBytes = 16777216
+    }
+
+let ceHttpMethodFromOpcatTag (tag: int) : Result<HttpMethod, CloudEdgeError> =
+    if tag = HTTP_GET then Ok Get
+    elif tag = HTTP_POST then Ok Post
+    elif tag = HTTP_PUT then Ok Put
+    elif tag = HTTP_PATCH then Ok Patch
+    elif tag = HTTP_DELETE then Ok Delete
+    elif tag = HTTP_HEAD then Ok Head
+    else Error (mkCloudEdgeError ExitUsageError "UNSUPPORTED_HTTP_METHOD" $"Unsupported HTTP method tag {tag}")
+
+// -------------------------------------------------------------------------
+// RFC 3986 Percent-Encoding (Path Segments & Query Values)
+// -------------------------------------------------------------------------
+
+let ceIsUnreserved (b: int) : bool =
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+    b = 45 || b = 46 || b = 95 || b = 126
+
+let ceHexUpper (n: int) : int =
+    let v = n &&& 15
+    if v < 10 then 48 + v else 55 + v
+
+let cePercentEncode (s: string) (keepComma: bool) : string =
+    let bs = fdStrToBytes s
+    let out : int array = Array.zeroCreate (bs.Length * 3 + 4)
+    let mutable pos = 0
+    let mutable i = 0
+    while i < bs.Length do
+        let b = bs.[i] &&& 255
+        if ceIsUnreserved b || (keepComma && b = 44) then
+            out.[pos] <- b
+            pos <- pos + 1
+        else
+            out.[pos] <- 37
+            out.[pos + 1] <- ceHexUpper (Bits.shrUnsigned b 4)
+            out.[pos + 2] <- ceHexUpper (b &&& 15)
+            pos <- pos + 3
+        i <- i + 1
+    fdSliceToStr out 0 pos
+
+let ceStripLeadingDashes (k: string) : string =
+    if k.Length >= 2 && int k.[0] = 45 && int k.[1] = 45 then
+        let bs = fdStrToBytes k
+        fdSliceToStr bs 2 (bs.Length - 2)
+    else k
+
+let ceNormKeyByte (b: int) : int =
+    let c = ceToLowerAsciiByte b
+    if c = 45 then 95 else c
+
+let ceNormalizeKeyCompare (a: string) (b: string) : bool =
+    if a = b then true
+    else
+        let ab = fdStrToBytes a
+        let bb = fdStrToBytes b
+        if ab.Length <> bb.Length then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while eq && i < ab.Length do
+                let ca = ceNormKeyByte ab.[i]
+                let cb = ceNormKeyByte bb.[i]
+                if ca <> cb then eq <- false
+                i <- i + 1
+            eq
+
+let ceValidateJsonKind (raw: string) (expectedKind: int) : Result<unit, CloudEdgeError> =
+    let bs = fdStrToBytes raw
+    let nodeCap = if bs.Length / 2 + 64 > 256 then bs.Length / 2 + 64 else 256
+    let escCap = if bs.Length + 64 > 256 then bs.Length + 64 else 256
+    let nodes = jsonNodeSoaCreate nodeCap
+    let spans = jsonSpanSoaCreate nodeCap
+    let escPool : int array = Array.zeroCreate escCap
+    let meta : int array = Array.zeroCreate 8
+    let r = jsonParseBorrowed bs bs.Length nodes spans escPool meta
+    if r < 0 || meta.[1] <> 0 then
+        Error (mkCloudEdgeError ExitUsageError "INVALID_BODY_JSON" $"Invalid JSON body (parseError={meta.[1]} at byte {meta.[2]})")
+    elif expectedKind >= 0 && jsonKind nodes r <> expectedKind then
+        Error (mkCloudEdgeError ExitUsageError "INVALID_PARAM_TYPE" $"JSON value has wrong root kind (expected {expectedKind}, got {jsonKind nodes r})")
+    else Ok ()
+
+let ceValidateJsonText (raw: string) : Result<unit, CloudEdgeError> =
+    ceValidateJsonKind raw (-1)
+
+let ceFormatJsonScalarForKind (rawVal: string) (schemaKind: int) (propName: string) : Result<string, CloudEdgeError> =
+    if schemaKind = SCHEMA_BOOL then
+        if rawVal = "true" || rawVal = "false" then Ok rawVal
+        else Error (mkCloudEdgeError ExitUsageError "INVALID_PARAM_TYPE" $"Body parameter '{propName}' expects boolean ('true' or 'false'), got '{rawVal}'")
+    elif schemaKind = SCHEMA_INTEGER || schemaKind = SCHEMA_NUMBER then
+        let bs = fdStrToBytes rawVal
+        if bs.Length > 0 && jsonValidateNumberSlice bs 0 bs.Length then
+            if schemaKind = SCHEMA_INTEGER && not (oaJsonNumIsExactInt rawVal) then
+                Error (mkCloudEdgeError ExitUsageError "INVALID_PARAM_TYPE" $"Body parameter '{propName}' expects integer, got '{rawVal}'")
+            else Ok rawVal
+        else
+            Error (mkCloudEdgeError ExitUsageError "INVALID_PARAM_TYPE" $"Body parameter '{propName}' expects number, got '{rawVal}'")
+    elif schemaKind = SCHEMA_NULL then
+        if rawVal = "null" then Ok "null"
+        else Error (mkCloudEdgeError ExitUsageError "INVALID_PARAM_TYPE" $"Body parameter '{propName}' expects null, got '{rawVal}'")
+    elif schemaKind = SCHEMA_OBJECT then
+        match ceValidateJsonKind rawVal JSON_OBJECT with
+        | Ok () -> Ok rawVal
+        | Error _ -> Error (mkCloudEdgeError ExitUsageError "INVALID_PARAM_TYPE" $"Body parameter '{propName}' expects a valid JSON object")
+    elif schemaKind = SCHEMA_ARRAY then
+        match ceValidateJsonKind rawVal JSON_ARRAY with
+        | Ok () -> Ok rawVal
+        | Error _ -> Error (mkCloudEdgeError ExitUsageError "INVALID_PARAM_TYPE" $"Body parameter '{propName}' expects a valid JSON array")
+    else
+        let b = oaBufCreate (rawVal.Length + 16)
+        oaBufPushJsonEscaped b rawVal
+        Ok (fdSliceToStr b.Data 0 b.Len)
+
+/// Interpret a `--set /ptr=val` value: valid JSON literal stays raw JSON; other tokens are JSON-escaped strings.
+let ceEncodeSetPatchValue (rawVal: string) : string =
+    if rawVal = "true" || rawVal = "false" || rawVal = "null" then rawVal
+    elif rawVal.Length > 0 then
+        let c0 = int rawVal.[0]
+        let looksJson = c0 = 123 || c0 = 91 || c0 = 34 || c0 = 45 || (c0 >= 48 && c0 <= 57)
+        if looksJson then
+            match ceValidateJsonText rawVal with
+            | Ok () -> rawVal
+            | Error _ ->
+                let b = oaBufCreate (rawVal.Length + 16)
+                oaBufPushJsonEscaped b rawVal
+                fdSliceToStr b.Data 0 b.Len
+        else
+            let b = oaBufCreate (rawVal.Length + 16)
+            oaBufPushJsonEscaped b rawVal
+            fdSliceToStr b.Data 0 b.Len
+    else "\"\""
+
+let ceSplitJsonPointer (ptr: string) : Result<string array, CloudEdgeError> =
+    if ptr.Length = 0 || int ptr.[0] <> 47 then
+        Error (mkCloudEdgeError ExitUsageError "INVALID_JSON_POINTER" $"--set pointer '{ptr}' must start with '/' (RFC 6901)")
+    else
+        let bs = fdStrToBytes ptr
+        let mutable segCnt = 0
+        let mutable i = 0
+        while i < bs.Length do
+            if bs.[i] = 47 then segCnt <- segCnt + 1
+            i <- i + 1
+        let segs : string array = Array.create segCnt ""
+        let mutable sIdx = 0
+        let mutable p = 1
+        let mutable bad = false
+        while not bad && p <= bs.Length && sIdx < segCnt do
+            let start = p
+            while p < bs.Length && bs.[p] <> 47 do p <- p + 1
+            let rawSeg = fdSliceToStr bs start (p - start)
+            let sb = fdStrToBytes rawSeg
+            let out : int array = Array.zeroCreate sb.Length
+            let mutable o = 0
+            let mutable k = 0
+            while not bad && k < sb.Length do
+                if sb.[k] = 126 then
+                    if k + 1 >= sb.Length then bad <- true
+                    elif sb.[k + 1] = 49 then out.[o] <- 47; o <- o + 1; k <- k + 2
+                    elif sb.[k + 1] = 48 then out.[o] <- 126; o <- o + 1; k <- k + 2
+                    else bad <- true
+                else
+                    out.[o] <- sb.[k]; o <- o + 1; k <- k + 1
+            segs.[sIdx] <- fdSliceToStr out 0 o
+            sIdx <- sIdx + 1
+            p <- p + 1
+        if bad then
+            Error (mkCloudEdgeError ExitUsageError "INVALID_JSON_POINTER" $"Invalid escape sequence in RFC 6901 pointer '{ptr}'")
+        else Ok segs
+
+/// Apply a single RFC 6901 `--set /seg1/seg2=jsonVal` update onto a JSON object string.
+/// Fails closed if traversing an intermediate segment encounters an existing non-object (e.g. array/scalar),
+/// and fails closed if any sibling raw span cannot be recovered (zero silent null substitution!).
+let rec ceApplySetPatchToObject (baseJson: string) (segs: string array) (depth: int) (valJson: string) : Result<string, CloudEdgeError> =
+    let bs = fdStrToBytes baseJson
+    let nodeCap = if bs.Length / 2 + 64 > 256 then bs.Length / 2 + 64 else 256
+    let escCap = if bs.Length + 64 > 256 then bs.Length + 64 else 256
+    let nodes = jsonNodeSoaCreate nodeCap
+    let spans = jsonSpanSoaCreate nodeCap
+    let escPool : int array = Array.zeroCreate escCap
+    let meta : int array = Array.zeroCreate 8
+    let rootId = jsonParseBorrowed bs bs.Length nodes spans escPool meta
+    if rootId < 0 || meta.[1] <> 0 || jsonKind nodes rootId <> JSON_OBJECT then
+        Error (mkCloudEdgeError ExitUsageError "SET_TARGET_NOT_OBJECT" "Cannot apply --set JSON pointer patch to non-object JSON body")
+    else
+        let targetKey = segs.[depth]
+        let isLeaf = (depth + 1 >= segs.Length)
+        let out = oaBufCreate (bs.Length + valJson.Length + 64)
+        oaBufPushByte out 123
+        let mutable cur = jsonChildrenBeginBounded nodes meta.[0] rootId
+        let mutable first = true
+        let mutable replaced = false
+        let mutable subErr : option<CloudEdgeError> = None
+        let spanOut : int array = Array.zeroCreate 2
+
+        while (match subErr with | None -> true | Some _ -> false) && jsonCursorHasNext cur do
+            let childId = jsonCursorCurrent cur
+            let kStr = jsonBorrowedKeyAsString nodes bs bs.Length escPool childId
+            if not first then oaBufPushByte out 44
+            first <- false
+            oaBufPushJsonEscaped out kStr
+            oaBufPushByte out 58
+            if kStr = targetKey then
+                replaced <- true
+                if isLeaf then
+                    oaBufPushStr out valJson
+                else
+                    if jsonKind nodes childId <> JSON_OBJECT then
+                        subErr <- Some (mkCloudEdgeError ExitUsageError "SET_INTERMEDIATE_NOT_OBJECT" $"Cannot traverse --set segment '{targetKey}': existing value is not a JSON object")
+                    elif jsonBorrowedRawSpan spans bs.Length childId spanOut <> FD_OK then
+                        subErr <- Some (mkCloudEdgeError ExitApiError "SET_SPAN_ERROR" $"Failed to read raw JSON span for '{targetKey}'")
+                    else
+                        let subStr = fdSliceToStr bs spanOut.[0] spanOut.[1]
+                        match ceApplySetPatchToObject subStr segs (depth + 1) valJson with
+                        | Ok updated -> oaBufPushStr out updated
+                        | Error e -> subErr <- Some e
+            else
+                if jsonBorrowedRawSpan spans bs.Length childId spanOut = FD_OK then
+                    oaBufPushStr out (fdSliceToStr bs spanOut.[0] spanOut.[1])
+                else
+                    subErr <- Some (mkCloudEdgeError ExitApiError "SET_SIBLING_SPAN_ERROR" $"Failed to read raw JSON span for sibling field '{kStr}'")
+            cur <- jsonChildrenNext nodes cur
+
+        match subErr with
+        | Some e -> Error e
+        | None ->
+            if not replaced then
+                if not first then oaBufPushByte out 44
+                oaBufPushJsonEscaped out targetKey
+                oaBufPushByte out 58
+                if isLeaf then
+                    oaBufPushStr out valJson
+                else
+                    match ceApplySetPatchToObject "{}" segs (depth + 1) valJson with
+                    | Ok updated -> oaBufPushStr out updated
+                    | Error e -> subErr <- Some e
+            match subErr with
+            | Some e -> Error e
+            | None ->
+                oaBufPushByte out 125
+                Ok (fdSliceToStr out.Data 0 out.Len)
+
+let ceApplyAllSetPatches (baseJson: string) (patches: KeyValueArg array) : Result<string, CloudEdgeError> =
+    let mutable cur = baseJson
+    let mutable err : option<CloudEdgeError> = None
+    let mutable i = 0
+    while (match err with | None -> true | Some _ -> false) && i < patches.Length do
+        match ceSplitJsonPointer patches.[i].Key with
+        | Error e -> err <- Some e
+        | Ok segs ->
+            let valJson = ceEncodeSetPatchValue patches.[i].Value
+            match ceApplySetPatchToObject cur segs 0 valJson with
+            | Error e -> err <- Some e
+            | Ok nextJson -> cur <- nextJson
+        i <- i + 1
+    match err with
+    | Some e -> Error e
+    | None -> Ok cur
+
+/// Substitute `{param}` placeholders in an OpenAPI path template with RFC 3986 percent-encoded values.
+let ceSubstitutePathTemplate (pathTmpl: string) (pathNames: string array) (pathVals: string array) (pathCnt: int) : Result<string, CloudEdgeError> =
+    let bs = fdStrToBytes pathTmpl
+    let n = bs.Length
+    let out = oaBufCreate (n + 128)
+    let mutable i = 0
+    let mutable err : option<CloudEdgeError> = None
+    while (match err with | None -> true | Some _ -> false) && i < n do
+        if bs.[i] = 123 then
+            let start = i + 1
+            let mutable j = start
+            while j < n && bs.[j] <> 125 do j <- j + 1
+            if j >= n then
+                err <- Some (mkCloudEdgeError ExitApiError "INVALID_PATH_TEMPLATE" $"Unclosed placeholder in path template '{pathTmpl}'")
+            else
+                let pName = fdSliceToStr bs start (j - start)
+                let mutable foundVal = ""
+                let mutable found = false
+                let mutable k = 0
+                while not found && k < pathCnt do
+                    if pathNames.[k] = pName then
+                        foundVal <- pathVals.[k]
+                        found <- true
+                    k <- k + 1
+                if not found || foundVal.Length = 0 then
+                    err <- Some (mkCloudEdgeError ExitUsageError "MISSING_REQUIRED_PARAMETER" $"Missing required path parameter '{pName}'")
+                elif foundVal = "." || foundVal = ".." then
+                    err <- Some (mkCloudEdgeError ExitUsageError "INVALID_PATH_VALUE" $"Refusing path traversal value '{foundVal}' for parameter '{pName}'")
+                else
+                    oaBufPushStr out (cePercentEncode foundVal false)
+                    i <- j + 1
+        else
+            oaBufPushByte out bs.[i]
+            i <- i + 1
+    match err with
+    | Some e -> Error e
+    | None -> Ok (fdSliceToStr out.Data 0 out.Len)
+
+/// Assemble URL query string from resolved query parameters + optional pagination override `(pagKey, pagVal)`.
+let ceBuildQueryString
+    (qNames: string array)
+    (qVals: string array)
+    (qEncs: int array)
+    (qCnt: int)
+    (pagKey: string)
+    (pagVal: string) : string =
+    let out = oaBufCreate 256
+    let mutable first = true
+    let mutable replacedPag = false
+    let mutable i = 0
+    while i < qCnt do
+        let name = qNames.[i]
+        let isPag = (pagKey.Length > 0 && name = pagKey)
+        let v = if isPag then (replacedPag <- true; pagVal) else qVals.[i]
+        if v.Length > 0 then
+            if not first then oaBufPushByte out 38
+            first <- false
+            oaBufPushStr out (cePercentEncode name false)
+            oaBufPushByte out 61
+            let keepComma = (qEncs.[i] = QENC_CSV)
+            oaBufPushStr out (cePercentEncode v keepComma)
+        i <- i + 1
+    if pagKey.Length > 0 && pagVal.Length > 0 && not replacedPag then
+        if not first then oaBufPushByte out 38
+        oaBufPushStr out (cePercentEncode pagKey false)
+        oaBufPushByte out 61
+        oaBufPushStr out (cePercentEncode pagVal false)
+    fdSliceToStr out.Data 0 out.Len
+
+let ceFindCursorParamName (opParams: ParamInfo array) : string =
+    let mutable found = "cursor"
+    let mutable i = 0
+    while i < opParams.Length do
+        if opParams.[i].Location = PARAM_QUERY then
+            if opParams.[i].Name = "page_token" then found <- "page_token"
+            elif opParams.[i].Name = "cursor" then found <- "cursor"
+        i <- i + 1
+    found
+
+let ceAddSecretRaw (arr: string array) (cntRef: int array) (sec: string) : string array =
+    if sec.Length = 0 then arr
+    else
+        let mutable buf = arr
+        let c = cntRef.[0]
+        if c >= buf.Length then
+            let nc = if buf.Length > 0 then buf.Length * 2 else 8
+            let next : string array = Array.create nc ""
+            let mutable i = 0
+            while i < c do next.[i] <- buf.[i]; i <- i + 1
+            buf <- next
+        buf.[c] <- sec
+        cntRef.[0] <- c + 1
+        buf
+
+/// Register raw secret AND both RFC 3986 percent-encoded forms so URL-encoded values can NEVER leak in diagnostics!
+let ceAddSecretAllForms (arr: string array) (cntRef: int array) (sec: string) : string array =
+    if sec.Length = 0 then arr
+    else
+        let mutable b = ceAddSecretRaw arr cntRef sec
+        let enc0 = cePercentEncode sec false
+        if enc0 <> sec then b <- ceAddSecretRaw b cntRef enc0
+        let enc1 = cePercentEncode sec true
+        if enc1 <> sec && enc1 <> enc0 then b <- ceAddSecretRaw b cntRef enc1
+        b
+
+let ceIsSensitiveKeyName (k: string) (bodyProps: SchemaPropInfo array) : bool =
+    let mutable hit = false
+    let mutable i = 0
+    while not hit && i < bodyProps.Length do
+        if bodyProps.[i].Sensitive && bodyProps.[i].Name = k then hit <- true
+        i <- i + 1
+    if hit then true
+    else
+        let kl = oaToLowerAscii k
+        kl = "secret" || kl = "password" || kl = "private_key" || kl = "client_secret" || kl = "api_key" || kl = "secret_access_key"
+
+let rec ceCollectSensitiveWalk
+    (nodes: JsonNodeSoA)
+    (bs: int array)
+    (escPool: int array)
+    (meta: int array)
+    (nodeId: int)
+    (bodyProps: SchemaPropInfo array)
+    (secBufIn: string array)
+    (secCntRef: int array)
+    (depth: int) : string array =
+    if depth > 16 || nodeId < 0 then secBufIn
+    else
+        let knd = jsonKind nodes nodeId
+        if knd = JSON_OBJECT then
+            let mutable secBuf = secBufIn
+            let mutable cur = jsonChildrenBeginBounded nodes meta.[0] nodeId
+            while jsonCursorHasNext cur do
+                let child = jsonCursorCurrent cur
+                let keyS = jsonBorrowedKeyAsString nodes bs bs.Length escPool child
+                let ck = jsonKind nodes child
+                if ceIsSensitiveKeyName keyS bodyProps then
+                    if ck = JSON_STRING then
+                        let v = jsonBorrowedAsString nodes bs bs.Length escPool child
+                        secBuf <- ceAddSecretAllForms secBuf secCntRef v
+                    else
+                        secBuf <- ceCollectSensitiveWalk nodes bs escPool meta child bodyProps secBuf secCntRef (depth + 1)
+                elif ck = JSON_OBJECT || ck = JSON_ARRAY then
+                    secBuf <- ceCollectSensitiveWalk nodes bs escPool meta child bodyProps secBuf secCntRef (depth + 1)
+                cur <- jsonChildrenNext nodes cur
+            secBuf
+        elif knd = JSON_ARRAY then
+            let mutable secBuf = secBufIn
+            let mutable cur = jsonChildrenBeginBounded nodes meta.[0] nodeId
+            while jsonCursorHasNext cur do
+                let elem = jsonCursorCurrent cur
+                let ek = jsonKind nodes elem
+                if ek = JSON_OBJECT || ek = JSON_ARRAY then
+                    secBuf <- ceCollectSensitiveWalk nodes bs escPool meta elem bodyProps secBuf secCntRef (depth + 1)
+                cur <- jsonChildrenNext nodes cur
+            secBuf
+        else secBufIn
+
+/// Recursively scan an assembled JSON request body for any `x-sensitive` properties (top-level or nested) and register their values + encoded forms.
+let ceCollectSensitiveBodySecrets (bodyJson: string) (bodyProps: SchemaPropInfo array) (secBufIn: string array) (secCntRef: int array) : string array =
+    if bodyJson.Length = 0 then secBufIn
+    else
+        let bs = fdStrToBytes bodyJson
+        let nodeCap = if bs.Length / 2 + 64 > 256 then bs.Length / 2 + 64 else 256
+        let escCap = if bs.Length + 64 > 256 then bs.Length + 64 else 256
+        let nodes = jsonNodeSoaCreate nodeCap
+        let spans = jsonSpanSoaCreate nodeCap
+        let escPool : int array = Array.zeroCreate escCap
+        let meta : int array = Array.zeroCreate 8
+        let rootId = jsonParseBorrowed bs bs.Length nodes spans escPool meta
+        if rootId >= 0 && meta.[1] = 0 then
+            ceCollectSensitiveWalk nodes bs escPool meta rootId bodyProps secBufIn secCntRef 0
+        else secBufIn
+
+/// Verify that a required request body (from `PARAM_BODY_MEDIA` Required or required `bodyProps`) is present,
+/// matches JSON object kind when an object body schema is declared (rejecting `--body []`), and includes all required top-level fields.
+let ceValidateRequiredBodyFields (bodyJson: string) (bodyProps: SchemaPropInfo array) (bodyRequired: bool) (expectsObjectBody: bool) (opId: string) : Result<unit, CloudEdgeError> =
+    let mutable anyReq = bodyRequired
+    let mutable i = 0
+    while not anyReq && i < bodyProps.Length do
+        if bodyProps.[i].Required then anyReq <- true
+        i <- i + 1
+    if bodyJson.Length = 0 then
+        if anyReq then
+            Error (mkCloudEdgeError ExitUsageError "MISSING_REQUIRED_BODY" $"Operation '{opId}' requires a JSON request body")
+        else Ok ()
+    else
+        let bs = fdStrToBytes bodyJson
+        let nodeCap = if bs.Length / 2 + 64 > 256 then bs.Length / 2 + 64 else 256
+        let escCap = if bs.Length + 64 > 256 then bs.Length + 64 else 256
+        let nodes = jsonNodeSoaCreate nodeCap
+        let spans = jsonSpanSoaCreate nodeCap
+        let escPool : int array = Array.zeroCreate escCap
+        let meta : int array = Array.zeroCreate 8
+        let rootId = jsonParseBorrowed bs bs.Length nodes spans escPool meta
+        if rootId < 0 || meta.[1] <> 0 then
+            Error (mkCloudEdgeError ExitUsageError "INVALID_BODY_JSON" $"Invalid JSON body for operation '{opId}'")
+        elif (expectsObjectBody || bodyProps.Length > 0) && jsonKind nodes rootId <> JSON_OBJECT then
+            Error (mkCloudEdgeError ExitUsageError "INVALID_BODY_KIND" $"Operation '{opId}' requires a JSON object request body")
+        else
+            let mutable missing = ""
+            let mutable k = 0
+            while missing.Length = 0 && k < bodyProps.Length do
+                if bodyProps.[k].Required then
+                    let pNode = jsonBorrowedPropChecked nodes bs bs.Length escPool rootId bodyProps.[k].Name
+                    if pNode < 0 then missing <- bodyProps.[k].Name
+                k <- k + 1
+            if missing.Length > 0 then
+                Error (mkCloudEdgeError ExitUsageError "MISSING_REQUIRED_BODY_FIELD" $"Missing required body field '{missing}' for operation '{opId}'")
+            else Ok ()
+
+let ceSnapshotSecrets (secBuf: string array) (cnt: int) : string array =
+    let exact : string array = Array.create cnt ""
+    let mutable i = 0
+    while i < cnt do exact.[i] <- secBuf.[i]; i <- i + 1
+    exact
+
+let ceBuildAuthHeaders
+    (cred: CredentialMaterial)
+    (httpMethod: HttpMethod)
+    (host: string)
+    (pathWithQuery: string)
+    (bodyBytes: int array)
+    (nowSec: int) : Result<HttpHeader array, CloudEdgeError> =
+    match cred with
+    | CredApiToken tok ->
+        let h : HttpHeader = { Name = "Authorization"; Value = "Bearer " + tok }
+        Ok [ h ]
+    | CredPagesUploadJwt jwt ->
+        let h : HttpHeader = { Name = "Authorization"; Value = "Bearer " + jwt }
+        Ok [ h ]
+    | CredWorkersAssetsJwt jwt ->
+        let h : HttpHeader = { Name = "Authorization"; Value = "Bearer " + jwt }
+        Ok [ h ]
+    | CredR2SigV4 (ak, sk, reg) ->
+        signR2Request (HttpCodec.methodName httpMethod) host pathWithQuery bodyBytes ak sk reg nowSec
+
+/// Truncate either top-level `result[]` OR R2 `result.buckets[]` JSON array to at most `keepCount` elements when `MaxItems` caps a page.
+let ceTruncateResultJson (rawJson: string) (keepCount: int) : string =
+    if keepCount < 0 then rawJson
+    else
+        let bs = fdStrToBytes rawJson
+        let nodeCap = if bs.Length / 2 + 64 > 256 then bs.Length / 2 + 64 else 256
+        let escCap = if bs.Length + 64 > 256 then bs.Length + 64 else 256
+        let nodes = jsonNodeSoaCreate nodeCap
+        let spans = jsonSpanSoaCreate nodeCap
+        let escPool : int array = Array.zeroCreate escCap
+        let meta : int array = Array.zeroCreate 8
+        let rootId = jsonParseBorrowed bs bs.Length nodes spans escPool meta
+        if rootId < 0 || meta.[1] <> 0 || jsonKind nodes rootId <> JSON_OBJECT then rawJson
+        else
+            let rNode = jsonBorrowedPropChecked nodes bs bs.Length escPool rootId "result"
+            let targetArr =
+                if rNode >= 0 && jsonKind nodes rNode = JSON_ARRAY then rNode
+                elif rNode >= 0 && jsonKind nodes rNode = JSON_OBJECT then
+                    let bNode = jsonBorrowedPropChecked nodes bs bs.Length escPool rNode "buckets"
+                    if bNode >= 0 && jsonKind nodes bNode = JSON_ARRAY then bNode else (-1)
+                else (-1)
+            if targetArr < 0 || jsonCount nodes targetArr <= keepCount then rawJson
+            else
+                let arrSpan : int array = Array.zeroCreate 2
+                if jsonBorrowedRawSpan spans bs.Length targetArr arrSpan <> FD_OK then rawJson
+                else
+                    let out = oaBufCreate (bs.Length + 32)
+                    oaBufPushStr out (fdSliceToStr bs 0 arrSpan.[0])
+                    oaBufPushByte out 91
+                    let mutable cur = jsonChildrenBeginBounded nodes meta.[0] targetArr
+                    let mutable idx = 0
+                    let itemSpan : int array = Array.zeroCreate 2
+                    while idx < keepCount && jsonCursorHasNext cur do
+                        let elem = jsonCursorCurrent cur
+                        if idx > 0 then oaBufPushByte out 44
+                        if jsonBorrowedRawSpan spans bs.Length elem itemSpan = FD_OK then
+                            oaBufPushStr out (fdSliceToStr bs itemSpan.[0] itemSpan.[1])
+                        idx <- idx + 1
+                        cur <- jsonChildrenNext nodes cur
+                    oaBufPushByte out 93
+                    let afterArr = arrSpan.[0] + arrSpan.[1]
+                    if afterArr < bs.Length then
+                        oaBufPushStr out (fdSliceToStr bs afterArr (bs.Length - afterArr))
+                    fdSliceToStr out.Data 0 out.Len
+
+let ceRedactPageInfo (pi: PageInfoData) (secrets: string array) : PageInfoData =
+    {
+        Page = pi.Page
+        PerPage = pi.PerPage
+        TotalPages = pi.TotalPages
+        Count = pi.Count
+        TotalCount = pi.TotalCount
+        Cursor = redactSecrets pi.Cursor secrets
+    }
+
+/// Execute a catalog operation over injected `sendFn` / `sleepMsFn` / `nowSecFn` / `emit`.
+let executeOperation
+    (cat: CloudEdgeCatalog)
+    (req: ExecuteRequest)
+    (sendFn: HttpRequest -> Result<HttpResponse, HttpError>)
+    (sleepMsFn: int -> unit)
+    (nowSecFn: unit -> int)
+    (emit: CloudEdgeEvent -> unit) : Result<ExecuteResult, CloudEdgeError> =
+    let credSecs = credentialSecrets req.Credential
+    let mutable secBuf : string array = Array.create (credSecs.Length * 3 + 16) ""
+    let secCntRef : int array = Array.zeroCreate 1
+    let mutable csi = 0
+    while csi < credSecs.Length do
+        secBuf <- ceAddSecretAllForms secBuf secCntRef credSecs.[csi]
+        csi <- csi + 1
+
+    let finishErr (e: CloudEdgeError) : Result<ExecuteResult, CloudEdgeError> =
+        let exactSecs = ceSnapshotSecrets secBuf secCntRef.[0]
+        let safeErr = redactError e exactSecs
+        emit (EvError safeErr)
+        Error safeErr
+
+    // 1. Lookup operation (fail closed on corrupt catalog ranges)
+    match getOpInfo cat req.OpDenseId with
+    | Error e -> finishErr e
+    | Ok op ->
+        // 2. Pre-wire auth realm verification (ZERO bytes sent on mismatch!)
+        match authRealmFromOpcatTag op.AuthRealmTag with
+        | Error e -> finishErr e
+        | Ok opRealm ->
+            match validateCredentialRealm opRealm req.Credential op.OpId with
+            | Error e -> finishErr e
+            | Ok () ->
+                // 3. Pre-wire `x-forge-require-confirmation` guard (requires BOTH Confirmed=true AND non-empty ConfirmToken!)
+                let needsConfirm = ((op.Flags &&& OP_FLAG_CONFIRM) <> 0)
+                if needsConfirm && (not req.Confirmed || req.ConfirmToken.Length = 0) then
+                    let promptHint = if op.ConfirmPrompt.Length > 0 then op.ConfirmPrompt else $"Operation '{op.OpId}' requires explicit confirmation (--yes)"
+                    finishErr (mkCloudEdgeError ExitUsageError "CONFIRMATION_REQUIRED" $"Confirmation token required for '{op.OpId}': {promptHint}")
+                else
+                    // 4. Resolve HTTP method, params, and body schema props (all fail-closed)
+                    match ceHttpMethodFromOpcatTag op.MethodTag, getOpParams cat op, getOpBodyProps cat op with
+                    | Error e, _, _ -> finishErr e
+                    | _, Error e, _ -> finishErr e
+                    | _, _, Error e -> finishErr e
+                    | Ok httpMethod, Ok opParams, Ok bodyProps ->
+                        let isBodyOnly = ((op.Flags &&& OP_FLAG_BODY_ONLY) <> 0)
+
+                        let maxP = req.Params.Length + opParams.Length + 8
+                        let pathNames : string array = Array.create maxP ""
+                        let pathVals : string array = Array.create maxP ""
+                        let mutable pathCnt = 0
+                        let qNames : string array = Array.create maxP ""
+                        let qVals : string array = Array.create maxP ""
+                        let qEncs : int array = Array.zeroCreate maxP
+                        let mutable qCnt = 0
+                        let hNames : string array = Array.create maxP ""
+                        let hVals : string array = Array.create maxP ""
+                        let mutable hCnt = 0
+                        let bNames : string array = Array.create maxP ""
+                        let bVals : string array = Array.create maxP ""
+                        let bKinds : int array = Array.zeroCreate maxP
+                        let mutable bCnt = 0
+
+                        let mutable paramErr : option<CloudEdgeError> = None
+                        let mutable pi = 0
+                        while (match paramErr with | None -> true | Some _ -> false) && pi < req.Params.Length do
+                            let rawKey = ceStripLeadingDashes req.Params.[pi].Key
+                            let rawVal = req.Params.[pi].Value
+                            let mutable matchedParam = (-1)
+                            let mutable k = 0
+                            while matchedParam < 0 && k < opParams.Length do
+                                let opP = opParams.[k]
+                                if opP.Location <> PARAM_BODY_MEDIA then
+                                    if opP.Name = rawKey || opP.FlagName = rawKey || ceNormalizeKeyCompare opP.Name rawKey || ceNormalizeKeyCompare opP.FlagName rawKey then
+                                        matchedParam <- k
+                                k <- k + 1
+                            if matchedParam >= 0 then
+                                let opP = opParams.[matchedParam]
+                                if opP.Sensitive then
+                                    secBuf <- ceAddSecretAllForms secBuf secCntRef rawVal
+                                if opP.Location = PARAM_PATH then
+                                    pathNames.[pathCnt] <- opP.Name
+                                    pathVals.[pathCnt] <- rawVal
+                                    pathCnt <- pathCnt + 1
+                                elif opP.Location = PARAM_QUERY then
+                                    qNames.[qCnt] <- opP.Name
+                                    qVals.[qCnt] <- rawVal
+                                    qEncs.[qCnt] <- opP.QueryEncoding
+                                    qCnt <- qCnt + 1
+                                elif opP.Location = PARAM_HEADER then
+                                    hNames.[hCnt] <- opP.Name
+                                    hVals.[hCnt] <- rawVal
+                                    hCnt <- hCnt + 1
+                            else
+                                let mutable matchedBody = (-1)
+                                let mutable bk = 0
+                                while matchedBody < 0 && bk < bodyProps.Length do
+                                    let bp = bodyProps.[bk]
+                                    if bp.Name = rawKey || ceNormalizeKeyCompare bp.Name rawKey then
+                                        matchedBody <- bk
+                                    bk <- bk + 1
+                                if matchedBody >= 0 then
+                                    let bp = bodyProps.[matchedBody]
+                                    if bp.Sensitive then
+                                        secBuf <- ceAddSecretAllForms secBuf secCntRef rawVal
+                                    if isBodyOnly then
+                                        paramErr <- Some (mkCloudEdgeError ExitUsageError "BODY_ONLY_REQUIRED" $"Operation '{op.OpId}' requires --body JSON input; flat flag '{rawKey}' is not allowed on body-only schemas")
+                                    else
+                                        match req.RawBodyJson with
+                                        | Some _ ->
+                                            paramErr <- Some (mkCloudEdgeError ExitUsageError "BODY_AND_FLAT_CONFLICT" $"Cannot combine --body with flat body parameter '{rawKey}'; use --set /pointer=value to patch --body")
+                                        | None ->
+                                            bNames.[bCnt] <- bp.Name
+                                            bVals.[bCnt] <- rawVal
+                                            bKinds.[bCnt] <- bp.TargetKind
+                                            bCnt <- bCnt + 1
+                                else
+                                    paramErr <- Some (mkCloudEdgeError ExitUsageError "UNKNOWN_PARAMETER" $"Unknown parameter '{rawKey}' for operation '{op.OpId}'")
+                            pi <- pi + 1
+
+                        match paramErr with
+                        | Some e -> finishErr e
+                        | None ->
+                            // Verify required path/query/header params + required flat body props
+                            let mutable reqErr : option<CloudEdgeError> = None
+                            let mutable ri = 0
+                            while (match reqErr with | None -> true | Some _ -> false) && ri < opParams.Length do
+                                let opP = opParams.[ri]
+                                if opP.Required && opP.Location <> PARAM_BODY_MEDIA then
+                                    let mutable present = false
+                                    if opP.Location = PARAM_PATH then
+                                        let mutable j = 0
+                                        while not present && j < pathCnt do
+                                            if pathNames.[j] = opP.Name then present <- true
+                                            j <- j + 1
+                                    elif opP.Location = PARAM_QUERY then
+                                        let mutable j = 0
+                                        while not present && j < qCnt do
+                                            if qNames.[j] = opP.Name then present <- true
+                                            j <- j + 1
+                                    elif opP.Location = PARAM_HEADER then
+                                        let mutable j = 0
+                                        while not present && j < hCnt do
+                                            if hNames.[j] = opP.Name then present <- true
+                                            j <- j + 1
+                                    if not present then
+                                        reqErr <- Some (mkCloudEdgeError ExitUsageError "MISSING_REQUIRED_PARAMETER" $"Missing required parameter '{opP.Name}' for operation '{op.OpId}'")
+                                ri <- ri + 1
+
+                            // When assembling a body purely from flat flags, enforce required body fields
+                            if (match reqErr with | None -> true | Some _ -> false) && bCnt > 0 && req.SetPatches.Length = 0 then
+                                let mutable bi = 0
+                                while (match reqErr with | None -> true | Some _ -> false) && bi < bodyProps.Length do
+                                    if bodyProps.[bi].Required then
+                                        let mutable foundB = false
+                                        let mutable j = 0
+                                        while not foundB && j < bCnt do
+                                            if bNames.[j] = bodyProps.[bi].Name then foundB <- true
+                                            j <- j + 1
+                                        if not foundB then
+                                            reqErr <- Some (mkCloudEdgeError ExitUsageError "MISSING_REQUIRED_BODY_FIELD" $"Missing required body field '{bodyProps.[bi].Name}' for operation '{op.OpId}'")
+                                    bi <- bi + 1
+
+                            match reqErr with
+                            | Some e -> finishErr e
+                            | None ->
+                                // Resolve & strictly validate destination endpoint for this realm BEFORE wire!
+                                let epRes : Result<BaseEndpoint, CloudEdgeError> =
+                                    match req.BaseUrlOverride with
+                                    | Some u when u.Length > 0 ->
+                                        match parseEndpointUrl u with
+                                        | Error e -> Error e
+                                        | Ok ep ->
+                                            match validateEndpointForRealm opRealm req.AccountIdForR2 ep with
+                                            | Error e -> Error e
+                                            | Ok () -> Ok ep
+                                    | _ -> canonicalEndpointForRealm opRealm req.AccountIdForR2
+                                match epRes with
+                                | Error e -> finishErr e
+                                | Ok ep ->
+                                    match ceSubstitutePathTemplate op.Path pathNames pathVals pathCnt with
+                                    | Error e -> finishErr e
+                                    | Ok resolvedRelPath ->
+                                        // Assemble request body (fail closed on multipart conflicts, undeclared multipart op, R2 SigV4 multipart, & missing required body fields!)
+                                        let opAllowsMultipart = ((op.Flags &&& OP_FLAG_MULTIPART) <> 0)
+                                        let bodyRes : Result<HttpBody * int array * string * string, CloudEdgeError> =
+                                            if req.MultipartParts.Length > 0 then
+                                                let hasJsonConflict =
+                                                    (match req.RawBodyJson with | Some _ -> true | None -> false) ||
+                                                    bCnt > 0 || req.SetPatches.Length > 0
+                                                if hasJsonConflict then
+                                                    Error (mkCloudEdgeError ExitUsageError "MULTIPART_BODY_CONFLICT" "Cannot combine MultipartParts with --body, --set, or flat body flags")
+                                                elif not opAllowsMultipart then
+                                                    Error (mkCloudEdgeError ExitUsageError "MULTIPART_NOT_SUPPORTED_FOR_OP" $"Operation '{op.OpId}' does not accept multipart/form-data request bodies")
+                                                elif authRealmToOpcatTag opRealm = REALM_R2_SIGV4 then
+                                                    Error (mkCloudEdgeError ExitUsageError "R2_SIGV4_MULTIPART_UNSUPPORTED" "R2SigV4 signing does not support multipart/form-data request bodies")
+                                                else
+                                                    Ok (MultipartBody ("clef-cloud-boundary-01", req.MultipartParts), Array.zeroCreate 0, "", "")
+                                            else
+                                                let baseJsonRes : Result<string, CloudEdgeError> =
+                                                    match req.RawBodyJson with
+                                                    | Some raw ->
+                                                        match ceValidateJsonText raw with
+                                                        | Error e -> Error e
+                                                        | Ok () -> Ok raw
+                                                    | None ->
+                                                        if bCnt > 0 then
+                                                            let jb = oaBufCreate 256
+                                                            oaBufPushByte jb 123
+                                                            let mutable bErr : option<CloudEdgeError> = None
+                                                            let mutable bi = 0
+                                                            while (match bErr with | None -> true | Some _ -> false) && bi < bCnt do
+                                                                if bi > 0 then oaBufPushByte jb 44
+                                                                oaBufPushJsonEscaped jb bNames.[bi]
+                                                                oaBufPushByte jb 58
+                                                                match ceFormatJsonScalarForKind bVals.[bi] bKinds.[bi] bNames.[bi] with
+                                                                | Error e -> bErr <- Some e
+                                                                | Ok lit -> oaBufPushStr jb lit
+                                                                bi <- bi + 1
+                                                            oaBufPushByte jb 125
+                                                            match bErr with
+                                                            | Some e -> Error e
+                                                            | None -> Ok (fdSliceToStr jb.Data 0 jb.Len)
+                                                        elif req.SetPatches.Length > 0 then
+                                                            Ok "{}"
+                                                        else
+                                                            Ok ""
+                                                match baseJsonRes with
+                                                | Error e -> Error e
+                                                | Ok baseJson ->
+                                                    let finalJsonRes : Result<string, CloudEdgeError> =
+                                                        if baseJson.Length = 0 then Ok ""
+                                                        elif req.SetPatches.Length > 0 then ceApplyAllSetPatches baseJson req.SetPatches
+                                                        else Ok baseJson
+                                                    match finalJsonRes with
+                                                    | Error e -> Error e
+                                                    | Ok finalJson ->
+                                                        let mutable bodyMediaReq = false
+                                                        let mutable bmi = 0
+                                                        while not bodyMediaReq && bmi < opParams.Length do
+                                                            if opParams.[bmi].Location = PARAM_BODY_MEDIA && opParams.[bmi].Required then
+                                                                bodyMediaReq <- true
+                                                            bmi <- bmi + 1
+                                                        let expectsObj =
+                                                            if op.ReqSchemaId >= 0 && op.ReqSchemaId < cat.SchemasCount then
+                                                                match catReadBytes cat (cat.SchemasOff + op.ReqSchemaId * STRIDE_SCHEMA + 12) 4 with
+                                                                | Ok kb -> oaReadU32At kb 0 = SCHEMA_OBJECT
+                                                                | Error _ -> false
+                                                            else false
+                                                        match ceValidateRequiredBodyFields finalJson bodyProps bodyMediaReq expectsObj op.OpId with
+                                                        | Error e -> Error e
+                                                        | Ok () ->
+                                                            if finalJson.Length = 0 then
+                                                                Ok (BytesBody (Array.zeroCreate 0), Array.zeroCreate 0, "", "")
+                                                            else
+                                                                let bArr = fdStrToBytes finalJson
+                                                                Ok (BytesBody bArr, bArr, "application/json", finalJson)
+
+                                        match bodyRes with
+                                        | Error e -> finishErr e
+                                        | Ok (httpBody, bodyRawBytes, contentType, assembledJsonStr) ->
+                                            // Scan assembled JSON body for x-sensitive properties before any event is emitted!
+                                            secBuf <- ceCollectSensitiveBodySecrets assembledJsonStr bodyProps secBuf secCntRef
+                                            let exactSecs = ceSnapshotSecrets secBuf secCntRef.[0]
+
+                                            // Determine initial page number from any caller-supplied `page` query parameter!
+                                            let mutable initPage = 1
+                                            let mutable pageParamErr : option<CloudEdgeError> = None
+                                            let mutable qi = 0
+                                            while (match pageParamErr with | None -> true | Some _ -> false) && qi < qCnt do
+                                                if qNames.[qi] = "page" then
+                                                    let pbs = fdStrToBytes qVals.[qi]
+                                                    let outV : int array = Array.zeroCreate 1
+                                                    if fdTryParseInt64Slice pbs 0 pbs.Length outV = 0 || outV.[0] <= 0 then
+                                                        pageParamErr <- Some (mkCloudEdgeError ExitUsageError "INVALID_PAGE_PARAM" $"Query parameter 'page' must be a positive integer (got '{qVals.[qi]}')")
+                                                    else
+                                                        initPage <- outV.[0]
+                                                qi <- qi + 1
+
+                                            match pageParamErr with
+                                            | Some e -> finishErr e
+                                            | None ->
+                                                let fullBasePath = ep.BasePath + resolvedRelPath
+                                                let safeDisplayPath = redactSecrets fullBasePath exactSecs
+                                                emit (EvStarted (op.OpId, HttpCodec.methodName httpMethod, safeDisplayPath))
+
+                                                let mutable pagKey = ""
+                                                let mutable pagVal = ""
+                                                let mutable currentPage = initPage
+                                                let mutable prevServerPage = (-1)
+                                                let mutable prevBodySha = ""
+                                                let cursorParamName = ceFindCursorParamName opParams
+
+                                                let mutable seenCursors : string array = Array.create 16 ""
+                                                let mutable seenCursorCnt = 0
+
+                                                let mutable pagesBuf : ClassifiedResponse array =
+                                                    Array.create 8 { HttpStatus = 0; RawBody = ""; PageInfo = emptyPageInfo (); HasPageInfo = false; ResultItemCount = 0 }
+                                                let mutable pagesCnt = 0
+                                                let mutable totalItems = 0
+                                                let mutable attemptsTotal = 0
+                                                let mutable lastPi = emptyPageInfo ()
+                                                let mutable loopDone = false
+                                                let mutable loopErr : option<CloudEdgeError> = None
+
+                                                while not loopDone && (match loopErr with | None -> true | Some _ -> false) do
+                                                    let qs = ceBuildQueryString qNames qVals qEncs qCnt pagKey pagVal
+                                                    let pathAndQuery = if qs.Length > 0 then fullBasePath + "?" + qs else fullBasePath
+
+                                                    match ceBuildAuthHeaders req.Credential httpMethod ep.Host pathAndQuery bodyRawBytes (nowSecFn ()) with
+                                                    | Error e ->
+                                                        let safeE = redactError e exactSecs
+                                                        emit (EvError safeE)
+                                                        loopErr <- Some safeE
+                                                    | Ok authHdrs ->
+                                                        let extraCt = if contentType.Length > 0 then 1 else 0
+                                                        let totalHdrs = authHdrs.Length + 1 + extraCt + hCnt
+                                                        let hdrs : HttpHeader array = Array.create totalHdrs { Name = ""; Value = "" }
+                                                        let mutable hi = 0
+                                                        let mutable ai = 0
+                                                        while ai < authHdrs.Length do
+                                                            hdrs.[hi] <- authHdrs.[ai]; hi <- hi + 1; ai <- ai + 1
+                                                        hdrs.[hi] <- { Name = "Accept"; Value = "application/json" }; hi <- hi + 1
+                                                        if contentType.Length > 0 then
+                                                            hdrs.[hi] <- { Name = "Content-Type"; Value = contentType }; hi <- hi + 1
+                                                        let mutable ui = 0
+                                                        while ui < hCnt do
+                                                            hdrs.[hi] <- { Name = hNames.[ui]; Value = hVals.[ui] }; hi <- hi + 1; ui <- ui + 1
+
+                                                        let diagPreview = redactSecrets $"Dispatching {HttpCodec.methodName httpMethod} {pathAndQuery} (headers={totalHdrs})" exactSecs
+                                                        emit (EvDiagnostic ("http", diagPreview))
+
+                                                        let httpReq : HttpRequest = {
+                                                            Method = httpMethod
+                                                            UseTls = ep.UseTls
+                                                            Host = ep.Host
+                                                            Port = ep.Port
+                                                            Path = pathAndQuery
+                                                            Headers = hdrs
+                                                            Body = httpBody
+                                                            TimeoutMs = if req.TimeoutMs > 0 then req.TimeoutMs else 30000
+                                                            MaxResponseBytes = if req.MaxResponseBytes > 0 then req.MaxResponseBytes else 16777216
+                                                        }
+
+                                                        match executeWithRetry httpReq req.AllowIdempotentPost exactSecs sendFn sleepMsFn nowSecFn emit with
+                                                        | Error e -> loopErr <- Some e
+                                                        | Ok retryRes ->
+                                                            attemptsTotal <- attemptsTotal + retryRes.AttemptsUsed
+                                                            match classifyResponse op.EnvelopeClass retryRes.Response with
+                                                            | Error e ->
+                                                                let safeE = redactError e exactSecs
+                                                                emit (EvError safeE)
+                                                                loopErr <- Some safeE
+                                                            | Ok crRaw ->
+                                                                // Check stalled-page condition BEFORE emitting EvResult (covers both total_pages > 0 and total_pages = 0!)
+                                                                let curBodySha = sha256HexStr crRaw.RawBody
+                                                                let isPageStalled =
+                                                                    req.PaginateAll && op.PaginationClass = PAG_PAGE && pagesCnt > 0 && crRaw.ResultItemCount > 0 &&
+                                                                    ((crRaw.PageInfo.Page > 0 && prevServerPage > 0 && crRaw.PageInfo.Page <= prevServerPage) ||
+                                                                     (crRaw.PageInfo.Page <= 0 && prevBodySha.Length > 0 && curBodySha = prevBodySha))
+                                                                if isPageStalled then
+                                                                    let stErr = redactError (mkCloudEdgeError ExitApiError "PAGINATION_STALLED_PAGE" $"Server returned stalled/repeated page (page={crRaw.PageInfo.Page}, prev={prevServerPage}) for '{op.OpId}'; aborting before duplicate emission") exactSecs
+                                                                    emit (EvError stErr)
+                                                                    loopErr <- Some stErr
+                                                                else
+                                                                    // Enforce MaxItems strictly BEFORE counting and emitting EvResult!
+                                                                    let (emitBody, countedItems) =
+                                                                        if req.MaxItems > 0 then
+                                                                            let rem = req.MaxItems - totalItems
+                                                                            if rem <= 0 then (ceTruncateResultJson crRaw.RawBody 0, 0)
+                                                                            elif crRaw.ResultItemCount > rem then (ceTruncateResultJson crRaw.RawBody rem, rem)
+                                                                            else (crRaw.RawBody, crRaw.ResultItemCount)
+                                                                        else
+                                                                            (crRaw.RawBody, crRaw.ResultItemCount)
+                                                                    let safeBody = redactSecrets emitBody exactSecs
+                                                                    let safePi = ceRedactPageInfo crRaw.PageInfo exactSecs
+                                                                    let cr : ClassifiedResponse = {
+                                                                        HttpStatus = crRaw.HttpStatus
+                                                                        RawBody = safeBody
+                                                                        PageInfo = safePi
+                                                                        HasPageInfo = crRaw.HasPageInfo
+                                                                        ResultItemCount = countedItems
+                                                                    }
+                                                                    if pagesCnt >= pagesBuf.Length then
+                                                                        let nc = pagesBuf.Length * 2
+                                                                        let next : ClassifiedResponse array =
+                                                                            Array.create nc { HttpStatus = 0; RawBody = ""; PageInfo = emptyPageInfo (); HasPageInfo = false; ResultItemCount = 0 }
+                                                                        let mutable q = 0
+                                                                        while q < pagesCnt do next.[q] <- pagesBuf.[q]; q <- q + 1
+                                                                        pagesBuf <- next
+                                                                    pagesBuf.[pagesCnt] <- cr
+                                                                    pagesCnt <- pagesCnt + 1
+                                                                    totalItems <- totalItems + countedItems
+                                                                    if cr.HasPageInfo then
+                                                                        lastPi <- cr.PageInfo
+                                                                        emit (EvPageInfo cr.PageInfo)
+                                                                    emit (EvProgress ("page", pagesCnt, if cr.PageInfo.TotalPages > 0 then cr.PageInfo.TotalPages else pagesCnt))
+                                                                    emit (EvResult (cr.HttpStatus, cr.RawBody))
+                                                                    prevBodySha <- curBodySha
+
+                                                                    if not req.PaginateAll || op.PaginationClass = PAG_NONE then
+                                                                        loopDone <- true
+                                                                    elif req.MaxItems > 0 && totalItems >= req.MaxItems then
+                                                                        loopDone <- true
+                                                                    elif pagesCnt >= MAX_PAGINATION_PAGES then
+                                                                        let limErr = redactError (mkCloudEdgeError ExitApiError "PAGINATION_LIMIT_EXCEEDED" $"Pagination exceeded safety limit of {MAX_PAGINATION_PAGES} pages") exactSecs
+                                                                        emit (EvError limErr)
+                                                                        loopErr <- Some limErr
+                                                                    elif op.PaginationClass = PAG_PAGE then
+                                                                        if crRaw.ResultItemCount = 0 then
+                                                                            loopDone <- true
+                                                                        elif crRaw.PageInfo.TotalPages > 0 && currentPage >= crRaw.PageInfo.TotalPages then
+                                                                            loopDone <- true
+                                                                        elif crRaw.PageInfo.TotalPages = 0 && not crRaw.HasPageInfo then
+                                                                            loopDone <- true
+                                                                        else
+                                                                            prevServerPage <- crRaw.PageInfo.Page
+                                                                            currentPage <- currentPage + 1
+                                                                            pagKey <- "page"
+                                                                            pagVal <- $"{currentPage}"
+                                                                    elif op.PaginationClass = PAG_CURSOR then
+                                                                        let nextCur = crRaw.PageInfo.Cursor
+                                                                        if nextCur.Length = 0 then
+                                                                            loopDone <- true
+                                                                        else
+                                                                            let mutable repeated = false
+                                                                            let mutable sc = 0
+                                                                            while not repeated && sc < seenCursorCnt do
+                                                                                if seenCursors.[sc] = nextCur then repeated <- true
+                                                                                sc <- sc + 1
+                                                                            if repeated then
+                                                                                let repErr = redactError (mkCloudEdgeError ExitApiError "PAGINATION_REPEATED_CURSOR" $"Repeated pagination cursor '{nextCur}' detected for '{op.OpId}'; aborting to prevent infinite loop") exactSecs
+                                                                                emit (EvError repErr)
+                                                                                loopErr <- Some repErr
+                                                                            elif crRaw.ResultItemCount = 0 then
+                                                                                loopDone <- true
+                                                                            else
+                                                                                if seenCursorCnt >= seenCursors.Length then
+                                                                                    let nc = seenCursors.Length * 2
+                                                                                    let next : string array = Array.create nc ""
+                                                                                    let mutable q = 0
+                                                                                    while q < seenCursorCnt do next.[q] <- seenCursors.[q]; q <- q + 1
+                                                                                    seenCursors <- next
+                                                                                seenCursors.[seenCursorCnt] <- nextCur
+                                                                                seenCursorCnt <- seenCursorCnt + 1
+                                                                                pagKey <- cursorParamName
+                                                                                pagVal <- nextCur
+                                                                    else
+                                                                        loopDone <- true
+
+                                                match loopErr with
+                                                | Some e -> Error e
+                                                | None ->
+                                                    let exactPages : ClassifiedResponse array =
+                                                        Array.create pagesCnt { HttpStatus = 0; RawBody = ""; PageInfo = emptyPageInfo (); HasPageInfo = false; ResultItemCount = 0 }
+                                                    let mutable cp = 0
+                                                    while cp < pagesCnt do exactPages.[cp] <- pagesBuf.[cp]; cp <- cp + 1
+                                                    Ok {
+                                                        OpId = op.OpId
+                                                        Pages = exactPages
+                                                        TotalItems = totalItems
+                                                        LastPageInfo = lastPi
+                                                        AttemptsTotal = attemptsTotal
+                                                    }
+
+/// Execute an ad-hoc raw Cloudflare API call (`clefc api <METHOD> <path>`) with explicit expected-realm guard,
+/// destination guard, all-event secret redaction, retry engine, and fail-closed envelope classification.
+let executeRawApi
+    (httpMethod: HttpMethod)
+    (rawPath: string)
+    (expectedRealm: CloudEdgeAuthRealm)
+    (cred: CredentialMaterial)
+    (rawBodyJson: option<string>)
+    (extraHeaders: HttpHeader array)
+    (envelopeClass: int)
+    (allowIdempotentPost: bool)
+    (baseUrlOverride: option<string>)
+    (timeoutMs: int)
+    (maxRespBytes: int)
+    (sendFn: HttpRequest -> Result<HttpResponse, HttpError>)
+    (sleepMsFn: int -> unit)
+    (nowSecFn: unit -> int)
+    (emit: CloudEdgeEvent -> unit) : Result<ClassifiedResponse, CloudEdgeError> =
+    let credSecs = credentialSecrets cred
+    let mutable secBuf : string array = Array.create (credSecs.Length * 3 + 8) ""
+    let secCntRef : int array = Array.zeroCreate 1
+    let mutable csi = 0
+    while csi < credSecs.Length do
+        secBuf <- ceAddSecretAllForms secBuf secCntRef credSecs.[csi]
+        csi <- csi + 1
+    let secrets = ceSnapshotSecrets secBuf secCntRef.[0]
+
+    let failRaw (e: CloudEdgeError) : Result<ClassifiedResponse, CloudEdgeError> =
+        let safeE = redactError e secrets
+        emit (EvError safeE)
+        Error safeE
+
+    let ceRawPathSafe (p: string) : bool =
+        if p.Length = 0 || int p.[0] <> 47 then false
+        else
+            let bs = fdStrToBytes p
+            let mutable ok = true
+            let mutable i = 0
+            while ok && i < bs.Length do
+                if bs.[i] <= 32 || bs.[i] >= 127 then ok <- false
+                i <- i + 1
+            ok
+
+    if not (ceRawPathSafe rawPath) then
+        failRaw (mkCloudEdgeError ExitUsageError "INVALID_API_PATH" $"API path must start with '/' and contain no whitespace/control characters (got '{rawPath}')")
+    else
+        match validateCredentialRealm expectedRealm cred rawPath with
+        | Error e -> failRaw e
+        | Ok () ->
+            let epRes : Result<BaseEndpoint, CloudEdgeError> =
+                match baseUrlOverride with
+                | Some u when u.Length > 0 ->
+                    match parseEndpointUrl u with
+                    | Error e -> Error e
+                    | Ok ep ->
+                        match validateEndpointForRealm expectedRealm "" ep with
+                        | Error e -> Error e
+                        | Ok () -> Ok ep
+                | _ -> canonicalEndpointForRealm expectedRealm ""
+            match epRes with
+            | Error e -> failRaw e
+            | Ok ep ->
+                let fullPath = ep.BasePath + rawPath
+                let bodyBytes =
+                    match rawBodyJson with
+                    | Some b when b.Length > 0 -> fdStrToBytes b
+                    | _ -> Array.zeroCreate 0
+                match ceBuildAuthHeaders cred httpMethod ep.Host fullPath bodyBytes (nowSecFn ()) with
+                | Error e -> failRaw e
+                | Ok authHdrs ->
+                    let hasCt = bodyBytes.Length > 0
+                    let totalHdrs = authHdrs.Length + 1 + (if hasCt then 1 else 0) + extraHeaders.Length
+                    let hdrs : HttpHeader array = Array.create totalHdrs { Name = ""; Value = "" }
+                    let mutable hi = 0
+                    let mutable ai = 0
+                    while ai < authHdrs.Length do hdrs.[hi] <- authHdrs.[ai]; hi <- hi + 1; ai <- ai + 1
+                    hdrs.[hi] <- { Name = "Accept"; Value = "application/json" }; hi <- hi + 1
+                    if hasCt then
+                        hdrs.[hi] <- { Name = "Content-Type"; Value = "application/json" }; hi <- hi + 1
+                    let mutable ei = 0
+                    while ei < extraHeaders.Length do hdrs.[hi] <- extraHeaders.[ei]; hi <- hi + 1; ei <- ei + 1
+
+                    emit (EvStarted ("raw-api", HttpCodec.methodName httpMethod, redactSecrets fullPath secrets))
+                    let httpReq : HttpRequest = {
+                        Method = httpMethod
+                        UseTls = ep.UseTls
+                        Host = ep.Host
+                        Port = ep.Port
+                        Path = fullPath
+                        Headers = hdrs
+                        Body = BytesBody bodyBytes
+                        TimeoutMs = if timeoutMs > 0 then timeoutMs else 30000
+                        MaxResponseBytes = if maxRespBytes > 0 then maxRespBytes else 16777216
+                    }
+                    match executeWithRetry httpReq allowIdempotentPost secrets sendFn sleepMsFn nowSecFn emit with
+                    | Error e -> Error e
+                    | Ok r ->
+                        match classifyResponse envelopeClass r.Response with
+                        | Error e -> failRaw e
+                        | Ok crRaw ->
+                            let safeCr : ClassifiedResponse = {
+                                HttpStatus = crRaw.HttpStatus
+                                RawBody = redactSecrets crRaw.RawBody secrets
+                                PageInfo = ceRedactPageInfo crRaw.PageInfo secrets
+                                HasPageInfo = crRaw.HasPageInfo
+                                ResultItemCount = crRaw.ResultItemCount
+                            }
+                            if safeCr.HasPageInfo then emit (EvPageInfo safeCr.PageInfo)
+                            emit (EvResult (safeCr.HttpStatus, safeCr.RawBody))
+                            Ok safeCr

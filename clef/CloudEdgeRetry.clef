@@ -1,0 +1,360 @@
+///{ Retry engine for Fidelity.CloudEdge Layer 0 (Fidelity.CloudEdge #1 AC 2):
+     - HTTP 429: honors `Retry-After` (delta-seconds OR RFC 9110 HTTP-date) + jittered exponential
+       backoff (cap 30 s, max 5 attempts -> EXIT_RATE_LIMITED = 5).
+     - HTTP 502 / 503 / 504 / PeerReset / DeadlineExceeded: retried STRICTLY for idempotent methods
+       (`GET | HEAD | PUT | DELETE`) or explicitly marked content-addressed POST (`allowIdempotentPost = true`),
+       NEVER for non-idempotent POST (such as D1 `/query`) or PATCH.
+     - Zero direct Console output; emits redacted `EvDiagnostic` events.
+}///
+module Fidelity.CloudEdge.Retry
+
+open Fidelity.Data.SpanScanner
+open Fidelity.Platform.Http.Types
+open Fidelity.Platform.Http.Codec
+open Fidelity.CloudEdge.Contracts
+
+let literal RETRY_MAX_ATTEMPTS   = 5
+let literal RETRY_BASE_DELAY_MS  = 500
+let literal RETRY_MAX_DELAY_MS   = 30000
+
+prove cloudedge_retry_bounds =
+    ensure (RETRY_MAX_ATTEMPTS = 5 && RETRY_BASE_DELAY_MS = 500 && RETRY_MAX_DELAY_MS = 30000)
+
+let cePathContainsStr (path: string) (needle: string) : bool =
+    let pb = fdStrToBytes path
+    let nb = fdStrToBytes needle
+    if nb.Length = 0 || pb.Length < nb.Length then false
+    else
+        let mutable found = false
+        let mutable i = 0
+        while not found && i + nb.Length <= pb.Length do
+            let mutable eq = true
+            let mutable j = 0
+            while eq && j < nb.Length do
+                if pb.[i + j] <> nb.[j] then eq <- false
+                j <- j + 1
+            if eq then found <- true
+            i <- i + 1
+        found
+
+let cePathEndsWithSegment (path: string) (seg: string) : bool =
+    // Strip query string first
+    let pb = fdStrToBytes path
+    let mutable pEnd = pb.Length
+    let mutable i = 0
+    while i < pb.Length && pEnd = pb.Length do
+        if pb.[i] = 63 then pEnd <- i
+        i <- i + 1
+    let sb = fdStrToBytes seg
+    if pEnd < sb.Length then false
+    else
+        let start = pEnd - sb.Length
+        let mutable ok = true
+        let mutable j = 0
+        while ok && j < sb.Length do
+            if pb.[start + j] <> sb.[j] then ok <- false
+            j <- j + 1
+        ok
+
+let ceStripQueryFromPath (path: string) : string =
+    let pb = fdStrToBytes path
+    let mutable pEnd = pb.Length
+    let mutable i = 0
+    while i < pb.Length && pEnd = pb.Length do
+        if pb.[i] = 63 then pEnd <- i
+        i <- i + 1
+    fdSliceToStr pb 0 pEnd
+
+let isD1QueryPath (path: string) : bool =
+    let p = ceStripQueryFromPath path
+    cePathContainsStr p "/d1/database/" && (cePathEndsWithSegment p "/query" || cePathEndsWithSegment p "/raw")
+
+/// Content-addressed Cloudflare upload POST routes safe to retry on transient 502/503/504/reset
+/// when explicitly opted in by caller; query string is stripped first and D1 `/query` is UNCONDITIONALLY excluded!
+let isContentAddressedPostPath (path: string) : bool =
+    let p = ceStripQueryFromPath path
+    if isD1QueryPath p then false
+    else
+        cePathEndsWithSegment p "/assets/upload" || cePathEndsWithSegment p "/pages/assets/upload" || cePathEndsWithSegment p "/workers/assets/upload"
+
+let isMethodRetryable (m: HttpMethod) (path: string) (allowIdempotentPost: bool) : bool =
+    match m with
+    | Get -> true
+    | Head -> true
+    | Put -> true
+    | Delete -> true
+    | Post -> allowIdempotentPost && isContentAddressedPostPath path
+    | Patch -> false
+
+let isTransportErrorRetryable (err: HttpError) : bool =
+    match err with
+    | PeerReset -> true
+    | DeadlineExceeded -> true
+    | _ -> false
+
+let httpErrorToCloudEdgeError (err: HttpError) : CloudEdgeError =
+    match err with
+    | InvalidRequest msg -> mkCloudEdgeError ExitUsageError "HTTP_INVALID_REQUEST" $"Invalid HTTP request: {msg}"
+    | DnsFailed code -> mkCloudEdgeError ExitTransportError "HTTP_DNS_FAILED" $"DNS resolution failed (gai={code})"
+    | ConnectFailed e -> mkCloudEdgeError ExitTransportError "HTTP_CONNECT_FAILED" $"TCP connect failed (errno={e})"
+    | TlsInitFailed msg -> mkCloudEdgeError ExitTransportError "TLS_INIT_FAILED" $"TLS initialization failed: {msg}"
+    | TlsVerifyFailed vr -> mkCloudEdgeError ExitTransportError "TLS_VERIFY_FAILED" $"TLS certificate verification failed (verify_result={vr})"
+    | TlsHostnameMismatch vr -> mkCloudEdgeError ExitTransportError "TLS_HOSTNAME_MISMATCH" $"TLS hostname verification failed (verify_result={vr})"
+    | TlsHandshakeFailed e -> mkCloudEdgeError ExitTransportError "TLS_HANDSHAKE_FAILED" $"TLS handshake failed (code={e})"
+    | TlsIoFailed e -> mkCloudEdgeError ExitTransportError "TLS_IO_FAILED" $"TLS/socket I/O failed (code={e})"
+    | DeadlineExceeded -> mkCloudEdgeError ExitTransportError "HTTP_DEADLINE_EXCEEDED" "HTTP request deadline exceeded"
+    | PeerReset -> mkCloudEdgeError ExitTransportError "HTTP_PEER_RESET" "Peer reset connection"
+    | ProtocolError msg -> mkCloudEdgeError ExitTransportError "HTTP_PROTOCOL_ERROR" $"HTTP protocol error: {msg}"
+    | TruncatedChunkedBody -> mkCloudEdgeError ExitTransportError "HTTP_TRUNCATED_CHUNKED" "Truncated chunked HTTP response body"
+    | DecompressionFailed msg -> mkCloudEdgeError ExitTransportError "HTTP_DECOMPRESS_FAILED" $"HTTP decompression failed: {msg}"
+    | ResponseTooLarge -> mkCloudEdgeError ExitTransportError "HTTP_RESPONSE_TOO_LARGE" "HTTP response exceeded maximum size"
+    | Cancelled -> mkCloudEdgeError ExitTransportError "HTTP_CANCELLED" "HTTP request cancelled"
+
+// -------------------------------------------------------------------------
+// RFC 9110 Retry-After Parser (delta-seconds AND HTTP-date IMF-fixdate / RFC 850 / asctime)
+// -------------------------------------------------------------------------
+
+let ceParseMonth3 (s: string) : int =
+    if s = "Jan" || s = "jan" || s = "JAN" then 1
+    elif s = "Feb" || s = "feb" || s = "FEB" then 2
+    elif s = "Mar" || s = "mar" || s = "MAR" then 3
+    elif s = "Apr" || s = "apr" || s = "APR" then 4
+    elif s = "May" || s = "may" || s = "MAY" then 5
+    elif s = "Jun" || s = "jun" || s = "JUN" then 6
+    elif s = "Jul" || s = "jul" || s = "JUL" then 7
+    elif s = "Aug" || s = "aug" || s = "AUG" then 8
+    elif s = "Sep" || s = "sep" || s = "SEP" then 9
+    elif s = "Oct" || s = "oct" || s = "OCT" then 10
+    elif s = "Nov" || s = "nov" || s = "NOV" then 11
+    elif s = "Dec" || s = "dec" || s = "DEC" then 12
+    else 0
+
+/// Convert UTC civil date/time to Unix epoch seconds (Howard Hinnant's days-from-civil).
+let ceDaysFromCivil (y0: int) (m: int) (d: int) : int =
+    let y = y0 - (if m <= 2 then 1 else 0)
+    let era = (if y >= 0 then y else y - 399) / 400
+    let yoe = y - era * 400
+    let mp = m + (if m > 2 then (-3) else 9)
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+
+let ceParseFixedUint (bs: int array) (off: int) (len: int) : int =
+    if off < 0 || len <= 0 || off + len > bs.Length then (-1)
+    else
+        let mutable v = 0
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < len do
+            let c = bs.[off + i]
+            if c < 48 || c > 57 then ok <- false
+            else v <- v * 10 + (c - 48)
+            i <- i + 1
+        if ok then v else (-1)
+
+/// Compute exact `(year, month, day, secOfDay)` in UTC from Unix epoch seconds (Howard Hinnant's civil-from-days).
+let ceUtcCivilFromEpochSec (epochSec: int) : int * int * int * int =
+    let days = epochSec / 86400
+    let secOfDay = epochSec % 86400
+    let z = days + 719468
+    let era = (if z >= 0 then z else z - 146096) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 then 3 else (-9))
+    let y = y0 + (if m <= 2 then 1 else 0)
+    (y, m, d, secOfDay)
+
+let ceUtcYearFromEpochSec (epochSec: int) : int =
+    let (y, _, _, _) = ceUtcCivilFromEpochSec epochSec
+    y
+
+/// Parse ALL THREE RFC 9110 §5.6.7 HTTP-date formats into Unix epoch seconds, or -1:
+///   1. IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`
+///   2. RFC 850:     `Sunday, 06-Nov-94 08:49:37 GMT` (RFC 9110 §5.6.7 sliding 50-year window relative to `nowEpochSec`)
+///   3. ANSI asctime: `Sun Nov  6 08:49:37 1994`
+let parseHttpDateEpochSecAt (raw: string) (nowEpochSec: int) : int =
+    let bs = fdStrToBytes raw
+    let mutable lo = 0
+    let mutable hi = bs.Length
+    while lo < hi && (bs.[lo] = 32 || bs.[lo] = 9) do lo <- lo + 1
+    while hi > lo && (bs.[hi - 1] = 32 || bs.[hi - 1] = 9) do hi <- hi - 1
+    let len = hi - lo
+    let finishDate (year: int) (mon: int) (day: int) (hh: int) (mm: int) (ss: int) : int =
+        if day >= 1 && day <= 31 && mon >= 1 && mon <= 12 && year >= 1970 &&
+           hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 60 then
+            (ceDaysFromCivil year mon day) * 86400 + hh * 3600 + mm * 60 + ss
+        else (-1)
+
+    // 1. IMF-fixdate (29 bytes): "DDD, DD Mon YYYY HH:MM:SS GMT"
+    if len = 29 && bs.[lo + 3] = 44 && bs.[lo + 4] = 32 && bs.[lo + 7] = 32 && bs.[lo + 11] = 32 &&
+       bs.[lo + 16] = 32 && bs.[lo + 19] = 58 && bs.[lo + 22] = 58 && bs.[lo + 25] = 32 &&
+       fdBytesEqStr bs (lo + 26) 3 "GMT" then
+        let day = ceParseFixedUint bs (lo + 5) 2
+        let mon = ceParseMonth3 (fdSliceToStr bs (lo + 8) 3)
+        let year = ceParseFixedUint bs (lo + 12) 4
+        let hh = ceParseFixedUint bs (lo + 17) 2
+        let mm = ceParseFixedUint bs (lo + 20) 2
+        let ss = ceParseFixedUint bs (lo + 23) 2
+        finishDate year mon day hh mm ss
+    // 2. ANSI C asctime() (24 bytes): "DDD Mon DD HH:MM:SS YYYY" (or single-digit space-padded day)
+    elif len = 24 && bs.[lo + 3] = 32 && bs.[lo + 7] = 32 && bs.[lo + 10] = 32 &&
+         bs.[lo + 13] = 58 && bs.[lo + 16] = 58 && bs.[lo + 19] = 32 then
+        let mon = ceParseMonth3 (fdSliceToStr bs (lo + 4) 3)
+        let day =
+            if bs.[lo + 8] = 32 then ceParseFixedUint bs (lo + 9) 1
+            else ceParseFixedUint bs (lo + 8) 2
+        let hh = ceParseFixedUint bs (lo + 11) 2
+        let mm = ceParseFixedUint bs (lo + 14) 2
+        let ss = ceParseFixedUint bs (lo + 17) 2
+        let year = ceParseFixedUint bs (lo + 20) 4
+        finishDate year mon day hh mm ss
+    else
+        // 3. RFC 850: "<Weekday>, DD-Mon-YY HH:MM:SS GMT" (RFC 9110 §5.6.7 50-year sliding window)
+        let mutable comma = (-1)
+        let mutable ci = lo
+        while comma < 0 && ci < hi do
+            if bs.[ci] = 44 then comma <- ci
+            ci <- ci + 1
+        if comma > lo && hi - comma = 24 && bs.[comma + 1] = 32 &&
+           bs.[comma + 4] = 45 && bs.[comma + 8] = 45 && bs.[comma + 11] = 32 &&
+           bs.[comma + 14] = 58 && bs.[comma + 17] = 58 && bs.[comma + 20] = 32 &&
+           fdBytesEqStr bs (comma + 21) 3 "GMT" then
+            let day = ceParseFixedUint bs (comma + 2) 2
+            let mon = ceParseMonth3 (fdSliceToStr bs (comma + 5) 3)
+            let yy = ceParseFixedUint bs (comma + 9) 2
+            let hh = ceParseFixedUint bs (comma + 12) 2
+            let mm = ceParseFixedUint bs (comma + 15) 2
+            let ss = ceParseFixedUint bs (comma + 18) 2
+            let (curYear, curMon, curDay, curSecOfDay) =
+                if nowEpochSec > 0 then ceUtcCivilFromEpochSec nowEpochSec else (2026, 1, 1, 0)
+            let century = (curYear / 100) * 100
+            if yy < 0 || yy > 99 then (-1)
+            else
+                let ePlus = finishDate (century + 100 + yy) mon day hh mm ss
+                let eCur = finishDate (century + yy) mon day hh mm ss
+                let eMinus = finishDate (century - 100 + yy) mon day hh mm ss
+                if nowEpochSec > 0 then
+                    let plus50Day = if curMon = 2 && curDay = 29 then 28 else curDay
+                    let plus50Epoch = (ceDaysFromCivil (curYear + 50) curMon plus50Day) * 86400 + curSecOfDay
+                    // Select the latest matching civil date at or before the upper 50-year cutoff (RFC 9110 §5.6.7).
+                    if ePlus >= 0 && ePlus <= plus50Epoch then ePlus
+                    elif eCur >= 0 && eCur <= plus50Epoch then eCur
+                    else eMinus
+                else eCur
+        else (-1)
+
+/// Parse `Retry-After` value (delta-seconds or RFC 9110 HTTP-date) into delay in milliseconds, or -1 if absent/invalid.
+let parseRetryAfterMs (rawHeader: string) (nowEpochSec: int) : int =
+    let bs = fdStrToBytes rawHeader
+    let mutable lo = 0
+    let mutable hi = bs.Length
+    while lo < hi && (bs.[lo] = 32 || bs.[lo] = 9) do lo <- lo + 1
+    while hi > lo && (bs.[hi - 1] = 32 || bs.[hi - 1] = 9) do hi <- hi - 1
+    if lo >= hi then (-1)
+    else
+        let outV : int array = Array.zeroCreate 1
+        if fdTryParseInt64Slice bs lo (hi - lo) outV <> 0 && outV.[0] >= 0 then
+            let secs = outV.[0]
+            let cappedSec = if secs > 3600 then 3600 else secs
+            cappedSec * 1000
+        else
+            let targetSec = parseHttpDateEpochSecAt rawHeader nowEpochSec
+            if targetSec < 0 then (-1)
+            else
+                let delta = targetSec - nowEpochSec
+                if delta <= 0 then 0
+                elif delta > 3600 then 3600000
+                else delta * 1000
+
+/// Compute jittered exponential backoff delay in ms, capped at RETRY_MAX_DELAY_MS (30,000 ms).
+/// Deterministic PRNG jitter in [0..25%] of the exponential base, seeded by `jitterSeed`.
+let computeBackoffDelayMs (attemptNumber: int) (retryAfterMs: int) (jitterSeed: int) : int =
+    if retryAfterMs >= 0 then
+        if retryAfterMs > RETRY_MAX_DELAY_MS then RETRY_MAX_DELAY_MS else retryAfterMs
+    else
+        let shift = if attemptNumber <= 1 then 0 elif attemptNumber > 6 then 6 else attemptNumber - 1
+        let expBase = RETRY_BASE_DELAY_MS <<< shift
+        let clampedBase = if expBase > RETRY_MAX_DELAY_MS then RETRY_MAX_DELAY_MS else expBase
+        // Mix seed via splitmix-style xor-mul for deterministic bounded jitter [0..25%]
+        let h = ((jitterSeed * 2654435761) ^^^ (attemptNumber * 40503)) &&& 0x7FFFFFFF
+        let maxJitter = clampedBase / 4
+        let jitter = if maxJitter > 0 then h % (maxJitter + 1) else 0
+        let total = clampedBase + jitter
+        if total > RETRY_MAX_DELAY_MS then RETRY_MAX_DELAY_MS else total
+
+type RetryExecutionResult = {
+    Response: HttpResponse
+    AttemptsUsed: int
+    TotalSleepMs: int
+}
+
+/// Execute an HTTP request with retry policy:
+/// - `429`: retries up to `RETRY_MAX_ATTEMPTS` (5) honoring `Retry-After` (delta-seconds or RFC 9110 HTTP-date)
+///   and capped at 30 s, EXCEPT D1 `/query` / `/raw` POST which fails closed after 1 attempt; if exhausted, returns `EXIT_RATE_LIMITED (5)`.
+/// - `502`/`503`/`504` and retryable transport errors (`PeerReset`/`DeadlineExceeded`):
+///   retried ONLY when `isMethodRetryable req.Method req.Path allowIdempotentPost` is true (never D1 `/query`).
+let executeWithRetry
+    (req: HttpRequest)
+    (allowIdempotentPost: bool)
+    (secrets: string array)
+    (sendFn: HttpRequest -> Result<HttpResponse, HttpError>)
+    (sleepMsFn: int -> unit)
+    (nowSecFn: unit -> int)
+    (emit: CloudEdgeEvent -> unit) : Result<RetryExecutionResult, CloudEdgeError> =
+    let canRetryTransient = isMethodRetryable req.Method req.Path allowIdempotentPost
+    let mutable attempt = 0
+    let mutable totalSleep = 0
+    let mutable doneFlag = false
+    let mutable finalRes : Result<RetryExecutionResult, CloudEdgeError> =
+        Error (mkCloudEdgeError ExitTransportError "RETRY_UNINIT" "Retry loop did not execute")
+
+    while not doneFlag && attempt < RETRY_MAX_ATTEMPTS do
+        attempt <- attempt + 1
+        match sendFn req with
+        | Ok resp ->
+            if resp.StatusCode = 429 then
+                let raHeaderOpt = HttpCodec.findHeaderValue resp.Headers "Retry-After"
+                let raMs =
+                    match raHeaderOpt with
+                    | Some hVal -> parseRetryAfterMs hVal (nowSecFn ())
+                    | None ->
+                        if resp.RetryAfterSeconds > 0 then resp.RetryAfterSeconds * 1000
+                        else (-1)
+                let isD1Post = (req.Method = Post && isD1QueryPath req.Path)
+                if isD1Post || attempt >= RETRY_MAX_ATTEMPTS then
+                    let raSec = if raMs >= 0 then raMs / 1000 else resp.RetryAfterSeconds
+                    let err = mkCloudEdgeHttpError ExitRateLimited "HTTP_429_EXHAUSTED" $"Rate limited (HTTP 429) after {attempt} attempt(s)" 429 raSec ""
+                    let safeErr = redactError err secrets
+                    emit (EvError safeErr)
+                    finalRes <- Error safeErr
+                    doneFlag <- true
+                else
+                    let delayMs = computeBackoffDelayMs attempt raMs (nowSecFn () + attempt * 997)
+                    emit (EvDiagnostic ("retry", redactSecrets $"HTTP 429 rate-limited on attempt {attempt}/{RETRY_MAX_ATTEMPTS}; sleeping {delayMs} ms before retry" secrets))
+                    sleepMsFn delayMs
+                    totalSleep <- totalSleep + delayMs
+            elif (resp.StatusCode = 502 || resp.StatusCode = 503 || resp.StatusCode = 504) && canRetryTransient && attempt < RETRY_MAX_ATTEMPTS then
+                let delayMs = computeBackoffDelayMs attempt (-1) (nowSecFn () + attempt * 131)
+                emit (EvDiagnostic ("retry", redactSecrets $"HTTP {resp.StatusCode} transient error on idempotent request attempt {attempt}/{RETRY_MAX_ATTEMPTS}; sleeping {delayMs} ms" secrets))
+                sleepMsFn delayMs
+                totalSleep <- totalSleep + delayMs
+            else
+                finalRes <- Ok { Response = resp; AttemptsUsed = attempt; TotalSleepMs = totalSleep }
+                doneFlag <- true
+        | Error httpErr ->
+            if isTransportErrorRetryable httpErr && canRetryTransient && attempt < RETRY_MAX_ATTEMPTS then
+                let delayMs = computeBackoffDelayMs attempt (-1) (nowSecFn () + attempt * 257)
+                emit (EvDiagnostic ("retry", redactSecrets $"Transient transport error on idempotent request attempt {attempt}/{RETRY_MAX_ATTEMPTS}; sleeping {delayMs} ms" secrets))
+                sleepMsFn delayMs
+                totalSleep <- totalSleep + delayMs
+            else
+                let ceErr = redactError (httpErrorToCloudEdgeError httpErr) secrets
+                emit (EvError ceErr)
+                finalRes <- Error ceErr
+                doneFlag <- true
+
+    finalRes

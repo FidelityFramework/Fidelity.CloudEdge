@@ -1,0 +1,31 @@
+# Pure-NTU Clef Discriminating Control Test Suite for Fidelity.CloudEdge #1.
+# Exercises real compiled cloudflare.opcat + real loopback TLS 1.3 server over Fidelity.Platform.Http.Linux.
+
+[package]
+name = "Fidelity.CloudEdge.Tests"
+version = "0.1.0"
+description = "Discriminating positive, exact-reason negative, and loopback TLS fault-injection controls for Fidelity.CloudEdge Layer 0-1."
+
+[compilation]
+target = "executable"
+
+[platform]
+os = "linux"
+arch = "x86_64"
+word_size = 64
+
+[dependencies]
+Fidelity.CloudEdge.Contracts = { path = "./Fidelity.CloudEdge.Contracts.fidproj" }
+Fidelity.CloudEdge.Management = { path = "./Fidelity.CloudEdge.Management.fidproj" }
+Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+Farscape.OpenApi = { path = "../../Farscape/clef/Farscape.OpenApi.fidproj" }
+Fidelity.Platform.Http.Protocol = { path = "../../Fidelity.Platform/Protocols/Http/Fidelity.Platform.Http.Protocol.fidproj" }
+Fidelity.Platform.Http.Linux = { path = "../../Fidelity.Platform/Environments/Linux/x86_64/Http/Fidelity.Platform.Http.Linux.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../../Fidelity.Cryptography/src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+
+[build]
+output = "Fidelity.CloudEdge.Tests"
+output_kind = "executable"
+sources = [
+    "Fidelity.CloudEdge.Tests.clef"
+]

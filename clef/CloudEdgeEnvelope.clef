@@ -1,0 +1,208 @@
+///{ Fail-closed Cloudflare `api-response-common` (`ENV_CLOUDFLARE`) envelope classifier and
+     `result_info` parser (Fidelity.CloudEdge #1 AC 2).
+     - HTTP 2xx with `{"success":false}`, missing `success`, non-boolean `success`, or malformed JSON
+       ALWAYS fails closed as EXIT_API_ERROR (1) — never silent OK!
+     - Extracts `result_info` (`page`, `per_page`, `total_pages`, `count`, `total_count`, `cursor` / `next_page_token`).
+     - Zero OS/FFI/Console dependencies.
+}///
+module Fidelity.CloudEdge.Envelope
+
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Json
+open Farscape.OpenApi.Types
+open Fidelity.Platform.Http.Types
+open Fidelity.CloudEdge.Contracts
+
+type ClassifiedResponse = {
+    HttpStatus: int
+    RawBody: string
+    PageInfo: PageInfoData
+    HasPageInfo: bool
+    ResultItemCount: int
+}
+
+let ceExitClassForHttpStatus (status: int) : CloudEdgeExitClass =
+    if status = 401 || status = 403 then ExitAuthError
+    elif status = 404 then ExitNotFound
+    elif status = 429 then ExitRateLimited
+    else ExitApiError
+
+let ceParseJsonForEnvelope (bodyBytes: int array) (bodyLen: int) : Result<JsonNodeSoA * JsonSpanSoA * int array * int array * int, string> =
+    let nodeCap = if bodyLen / 2 + 64 > 256 then bodyLen / 2 + 64 else 256
+    let escCap = if bodyLen + 64 > 256 then bodyLen + 64 else 256
+    let nodes = jsonNodeSoaCreate nodeCap
+    let spans = jsonSpanSoaCreate nodeCap
+    let escPool : int array = Array.zeroCreate escCap
+    let meta : int array = Array.zeroCreate 8
+    let rootId = jsonParseBorrowed bodyBytes bodyLen nodes spans escPool meta
+    if rootId < 0 || meta.[1] <> 0 then
+        Error $"Malformed JSON response (parseError={meta.[1]} at byte {meta.[2]})"
+    else
+        Ok (nodes, spans, escPool, meta, rootId)
+
+let ceExtractIntProp (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (objId: int) (key: string) : int =
+    let n = jsonBorrowedPropChecked nodes src srcLen escPool objId key
+    if n < 0 then 0
+    else
+        let outV : int array = Array.zeroCreate 1
+        if jsonBorrowedTryAsInt64 nodes src srcLen n outV <> 0 then outV.[0]
+        else 0
+
+let ceExtractStrProp (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (objId: int) (key: string) : string =
+    let n = jsonBorrowedPropChecked nodes src srcLen escPool objId key
+    if n >= 0 && jsonKind nodes n = JSON_STRING then
+        jsonBorrowedAsString nodes src srcLen escPool n
+    else ""
+
+let ceExtractCloudflareErrors (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (meta: int array) (rootId: int) : string * string =
+    let errsNode = jsonBorrowedPropChecked nodes src srcLen escPool rootId "errors"
+    if errsNode < 0 || jsonKind nodes errsNode <> JSON_ARRAY || jsonCount nodes errsNode = 0 then
+        ("CF_API_ERROR", "Cloudflare API returned success=false with no error details")
+    else
+        let mutable cur = jsonChildrenBeginBounded nodes meta.[0] errsNode
+        let mutable firstCode = "CF_API_ERROR"
+        let mutable summary = ""
+        let mutable idx = 0
+        while idx < 5 && jsonCursorHasNext cur do
+            let eNode = jsonCursorCurrent cur
+            if jsonKind nodes eNode = JSON_OBJECT then
+                let cNode = jsonBorrowedPropChecked nodes src srcLen escPool eNode "code"
+                let mNode = jsonBorrowedPropChecked nodes src srcLen escPool eNode "message"
+                let mutable cStr = ""
+                if cNode >= 0 then
+                    let outV : int array = Array.zeroCreate 1
+                    if jsonBorrowedTryAsInt64 nodes src srcLen cNode outV <> 0 then
+                        cStr <- $"{outV.[0]}"
+                    elif jsonKind nodes cNode = JSON_STRING then
+                        cStr <- jsonBorrowedAsString nodes src srcLen escPool cNode
+                let mStr =
+                    if mNode >= 0 && jsonKind nodes mNode = JSON_STRING then
+                        jsonBorrowedAsString nodes src srcLen escPool mNode
+                    else ""
+                if idx = 0 && cStr.Length > 0 then firstCode <- $"CF_{cStr}"
+                let piece =
+                    if cStr.Length > 0 && mStr.Length > 0 then $"[{cStr}] {mStr}"
+                    elif mStr.Length > 0 then mStr
+                    elif cStr.Length > 0 then $"[{cStr}]"
+                    else ""
+                if piece.Length > 0 then
+                    summary <- if summary.Length = 0 then piece else summary + "; " + piece
+            idx <- idx + 1
+            cur <- jsonChildrenNext nodes cur
+        if summary.Length = 0 then (firstCode, "Cloudflare API returned success=false")
+        else (firstCode, summary)
+
+let ceExtractPageInfo (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (rootId: int) : bool * PageInfoData =
+    let ri = jsonBorrowedPropChecked nodes src srcLen escPool rootId "result_info"
+    if ri < 0 || jsonKind nodes ri <> JSON_OBJECT then
+        // Also check top-level `cursor` / `next_page_token` if present outside result_info
+        let topCur = ceExtractStrProp nodes src srcLen escPool rootId "cursor"
+        let topTok = if topCur.Length > 0 then topCur else ceExtractStrProp nodes src srcLen escPool rootId "next_page_token"
+        if topTok.Length > 0 then
+            (true, { Page = 0; PerPage = 0; TotalPages = 0; Count = 0; TotalCount = 0; Cursor = topTok })
+        else
+            (false, emptyPageInfo ())
+    else
+        let page = ceExtractIntProp nodes src srcLen escPool ri "page"
+        let perPage = ceExtractIntProp nodes src srcLen escPool ri "per_page"
+        let totalPages = ceExtractIntProp nodes src srcLen escPool ri "total_pages"
+        let count = ceExtractIntProp nodes src srcLen escPool ri "count"
+        let totalCount = ceExtractIntProp nodes src srcLen escPool ri "total_count"
+        let c1 = ceExtractStrProp nodes src srcLen escPool ri "cursor"
+        let cursor =
+            if c1.Length > 0 then c1
+            else
+                let c2 = ceExtractStrProp nodes src srcLen escPool ri "next_page_token"
+                if c2.Length > 0 then c2
+                else
+                    // Check nested `cursors.after` (used by some Cloudflare list endpoints)
+                    let cursObj = jsonBorrowedPropChecked nodes src srcLen escPool ri "cursors"
+                    if cursObj >= 0 && jsonKind nodes cursObj = JSON_OBJECT then
+                        ceExtractStrProp nodes src srcLen escPool cursObj "after"
+                    else ""
+        (true, {
+            Page = page
+            PerPage = perPage
+            TotalPages = totalPages
+            Count = count
+            TotalCount = totalCount
+            Cursor = cursor
+        })
+
+let ceExtractResultItemCount (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (rootId: int) : int =
+    let rNode = jsonBorrowedPropChecked nodes src srcLen escPool rootId "result"
+    if rNode < 0 then 0
+    elif jsonKind nodes rNode = JSON_ARRAY then jsonCount nodes rNode
+    elif jsonKind nodes rNode = JSON_OBJECT then
+        // R2 buckets returns `result.buckets[]`
+        let bNode = jsonBorrowedPropChecked nodes src srcLen escPool rNode "buckets"
+        if bNode >= 0 && jsonKind nodes bNode = JSON_ARRAY then jsonCount nodes bNode
+        else 1
+    elif jsonKind nodes rNode = JSON_NULL then 0
+    else 1
+
+/// Classify an HTTP response according to its `.opcat` `EnvelopeClass`.
+/// For `ENV_CLOUDFLARE` (`api-response-common`):
+///   - Malformed JSON or non-object root -> fail closed `EXIT_API_ERROR` (even on HTTP 2xx!)
+///   - Missing or non-boolean `success` -> fail closed `EXIT_API_ERROR` (even on HTTP 2xx!)
+///   - `success == false` -> fail closed (`EXIT_AUTH_ERROR` for 401/403, `EXIT_NOT_FOUND` for 404,
+///     `EXIT_RATE_LIMITED` for 429, `EXIT_API_ERROR` for 2xx and all other statuses)
+///   - HTTP non-2xx even if `success == true` -> fail closed by HTTP status class.
+let classifyResponse (envelopeClass: int) (resp: HttpResponse) : Result<ClassifiedResponse, CloudEdgeError> =
+    let rawBody = if resp.Body.Length > 0 then fdSliceToStr resp.Body 0 resp.Body.Length else ""
+    let status = resp.StatusCode
+    let is2xx = status >= 200 && status < 300
+
+    if envelopeClass = ENV_NO_CONTENT then
+        if is2xx then
+            Ok { HttpStatus = status; RawBody = rawBody; PageInfo = emptyPageInfo (); HasPageInfo = false; ResultItemCount = 0 }
+        else
+            let cls = ceExitClassForHttpStatus status
+            Error (mkCloudEdgeHttpError cls $"HTTP_{status}" $"HTTP {status} error on no-content route" status resp.RetryAfterSeconds rawBody)
+    elif envelopeClass = ENV_RAW || envelopeClass = ENV_STREAM then
+        if is2xx then
+            Ok { HttpStatus = status; RawBody = rawBody; PageInfo = emptyPageInfo (); HasPageInfo = false; ResultItemCount = 1 }
+        else
+            let cls = ceExitClassForHttpStatus status
+            Error (mkCloudEdgeHttpError cls $"HTTP_{status}" $"HTTP {status} error on raw/stream route" status resp.RetryAfterSeconds rawBody)
+    else
+        // ENV_CLOUDFLARE (api-response-common): ALWAYS parse & validate boolean `success`
+        if resp.Body.Length = 0 then
+            let cls = if is2xx then ExitApiError else ceExitClassForHttpStatus status
+            Error (mkCloudEdgeHttpError cls "CF_EMPTY_ENVELOPE" $"Empty response body for Cloudflare envelope (HTTP {status})" status resp.RetryAfterSeconds "")
+        else
+            match ceParseJsonForEnvelope resp.Body resp.Body.Length with
+            | Error parseErr ->
+                let cls = if is2xx then ExitApiError else ceExitClassForHttpStatus status
+                Error (mkCloudEdgeHttpError cls "CF_MALFORMED_JSON" $"Cloudflare envelope invalid JSON (HTTP {status}): {parseErr}" status resp.RetryAfterSeconds "")
+            | Ok (nodes, _, escPool, meta, rootId) ->
+                if jsonKind nodes rootId <> JSON_OBJECT then
+                    let cls = if is2xx then ExitApiError else ceExitClassForHttpStatus status
+                    Error (mkCloudEdgeHttpError cls "CF_NON_OBJECT_ENVELOPE" $"Cloudflare envelope root is not a JSON object (HTTP {status})" status resp.RetryAfterSeconds "")
+                else
+                    let succNode = jsonBorrowedPropChecked nodes resp.Body resp.Body.Length escPool rootId "success"
+                    if succNode < 0 then
+                        let cls = if is2xx then ExitApiError else ceExitClassForHttpStatus status
+                        Error (mkCloudEdgeHttpError cls "CF_MISSING_SUCCESS" $"Cloudflare envelope missing required boolean 'success' field (HTTP {status})" status resp.RetryAfterSeconds "")
+                    elif jsonKind nodes succNode <> JSON_BOOL then
+                        let cls = if is2xx then ExitApiError else ceExitClassForHttpStatus status
+                        Error (mkCloudEdgeHttpError cls "CF_NON_BOOL_SUCCESS" $"Cloudflare envelope 'success' field is not a boolean (HTTP {status})" status resp.RetryAfterSeconds "")
+                    else
+                        let isSuccess = (jsonAsBool nodes succNode = 1)
+                        if not isSuccess then
+                            let (errCode, errMsg) = ceExtractCloudflareErrors nodes resp.Body resp.Body.Length escPool meta rootId
+                            let cls = if is2xx then ExitApiError else ceExitClassForHttpStatus status
+                            Error (mkCloudEdgeHttpError cls errCode $"Cloudflare API error (HTTP {status}): {errMsg}" status resp.RetryAfterSeconds rawBody)
+                        elif not is2xx then
+                            let cls = ceExitClassForHttpStatus status
+                            Error (mkCloudEdgeHttpError cls $"HTTP_{status}" $"HTTP {status} non-2xx status despite success=true" status resp.RetryAfterSeconds rawBody)
+                        else
+                            let (hasPi, pi) = ceExtractPageInfo nodes resp.Body resp.Body.Length escPool rootId
+                            let itemCount = ceExtractResultItemCount nodes resp.Body resp.Body.Length escPool rootId
+                            Ok {
+                                HttpStatus = status
+                                RawBody = rawBody
+                                PageInfo = pi
+                                HasPageInfo = hasPi
+                                ResultItemCount = itemCount
+                            }

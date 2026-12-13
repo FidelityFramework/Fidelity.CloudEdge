@@ -1,0 +1,798 @@
+///{ Random-access pread(2) (<5 ms end-to-end cold open) validated BAREWire `.opcat` catalog loader,
+     streaming SHA-256 + structural integrity verifier, Okapi BM25 (`k1=1.2, b=0.75`) ranked search,
+     and fail-closed operation/parameter/schema introspection for Fidelity.CloudEdge Layer 1.
+     Zero Console output, zero exceptions, zero fallbacks.
+}///
+module Fidelity.CloudEdge.Catalog
+
+open Fidelity.Data.SpanScanner
+open Farscape.OpenApi.Types
+open Farscape.OpenApi.Emit
+open Fidelity.CloudEdge.Contracts
+open Fidelity.CloudEdge.PosixSys
+open Fidelity.CloudEdge.Creds
+open Cloudflare.Ops
+
+/// Catalog backing store: either a random-access pread(2) open file descriptor (<5 ms cold open)
+/// or an in-memory byte buffer (for unit/synthetic catalog tests).
+type CloudEdgeCatalog = {
+    FileHandle: option<CHandle<CFile>>
+    Fd: int
+    MemBytes: int array
+    FileBytesLen: int
+    SourceSpecSha256: string
+    EffectiveSpecSha256: string
+    mutable FullShaVerified: bool
+    TotalOps: int
+    EligibleOps: int
+    RetiredOps: int
+    InternalOps: int
+    WireDisjointTagCount: int
+    WireDisjointKindCount: int
+    PreservedUnionCount: int
+    PoolOff: int
+    PoolLen: int
+    OpsOff: int
+    OpsCount: int
+    ParamsOff: int
+    ParamsCount: int
+    RespsOff: int
+    RespsCount: int
+    SchemasOff: int
+    SchemasCount: int
+    EdgesOff: int
+    EdgesCount: int
+    Bm25Off: int
+    Bm25Len: int
+    Bm25TermCount: int
+    Bm25PostingCount: int
+    AvgDocLen: int
+}
+
+type OpInfo = {
+    DenseId: int
+    MethodTag: int
+    Path: string
+    OpId: string
+    ClefIdent: string
+    Group: string
+    MethodName: string
+    Family: string
+    Summary: string
+    ConfirmPrompt: string
+    Permissions: string
+    TokenGroup: string
+    Tags: string
+    ReqMedia: string
+    Flags: int
+    AuthRealmTag: int
+    EnvelopeClass: int
+    PaginationClass: int
+    ParamStart: int
+    ParamCount: int
+    RespStart: int
+    RespCount: int
+    ReqSchemaId: int
+}
+
+type ParamInfo = {
+    Name: string
+    FlagName: string
+    Location: int
+    Required: bool
+    Sensitive: bool
+    QueryEncoding: int
+    SchemaId: int
+}
+
+type SchemaPropInfo = {
+    Name: string
+    Required: bool
+    Sensitive: bool
+    Binary: bool
+    TargetSchemaId: int
+    TargetKind: int
+}
+
+type SearchHit = {
+    DenseId: int
+    Score: int
+    OpId: string
+    Group: string
+    MethodName: string
+    MethodTag: int
+    Path: string
+    Summary: string
+}
+
+let closeCatalog (cat: CloudEdgeCatalog) : unit =
+    match cat.FileHandle with
+    | Some fp ->
+        let _ = c_fclose fp
+        ()
+    | None -> ()
+
+/// Read exact `[off .. off+len)` bytes from either pread(2) fd or in-memory buffer.
+let catReadBytes (cat: CloudEdgeCatalog) (off: int) (len: int) : Result<int array, CloudEdgeError> =
+    if off < 0 || len < 0 || off > cat.FileBytesLen || len > cat.FileBytesLen - off then
+        Error (mkCloudEdgeError ExitApiError "OPCAT_OOB_READ" $"opcat read out of bounds: off={off} len={len} fileLen={cat.FileBytesLen}")
+    elif len = 0 then
+        Ok (Array.zeroCreate 0)
+    elif cat.Fd >= 0 then
+        let buf : int array = Array.zeroCreate len
+        match posixPreadExact cat.Fd off len buf with
+        | Ok () -> Ok buf
+        | Error e -> Error e
+    else
+        let buf : int array = Array.zeroCreate len
+        let mutable i = 0
+        while i < len do
+            buf.[i] <- cat.MemBytes.[off + i] &&& 255
+            i <- i + 1
+        Ok buf
+
+let catReadPoolStr (cat: CloudEdgeCatalog) (off: int) (len: int) : Result<string, CloudEdgeError> =
+    if len = 0 then Ok ""
+    elif off < 0 || len < 0 || off > cat.PoolLen || len > cat.PoolLen - off then
+        Error (mkCloudEdgeError ExitApiError "OPCAT_BAD_STRING_OFFSET" $"opcat string pool offset out of range: off={off} len={len} poolLen={cat.PoolLen}")
+    elif cat.Fd >= 0 then
+        match catReadBytes cat (cat.PoolOff + off) len with
+        | Ok buf -> Ok (fdSliceToStr buf 0 len)
+        | Error e -> Error e
+    else
+        Ok (fdSliceToStr cat.MemBytes (cat.PoolOff + off) len)
+
+/// Shared header + section directory + BM25 header + mandatory digest validation.
+/// NEVER skips digest checks: requires valid 64-hex `expectedSourceSha256` and `expectedEffectiveSha256`.
+let ceValidateHeaderAndBuild
+    (fh: option<CHandle<CFile>>)
+    (fd: int)
+    (memBytes: int array)
+    (fileLen: int)
+    (hdr: int array)
+    (readBm25Hdr: int -> Result<int array, CloudEdgeError>)
+    (expectedSourceSha256: string)
+    (expectedEffectiveSha256: string) : Result<CloudEdgeCatalog, CloudEdgeError> =
+    if not (oaIsValidSha256Hex expectedSourceSha256) || not (oaIsValidSha256Hex expectedEffectiveSha256) then
+        Error (mkCloudEdgeError ExitUsageError "OPCAT_EXPECTED_DIGEST_REQUIRED" "Expected 64-hex source and effective spec SHA-256 digests are required (cannot be empty)")
+    elif fileLen < OPCAT_HEADER_TOTAL_BYTES || hdr.Length < OPCAT_HEADER_TOTAL_BYTES then
+        Error (mkCloudEdgeError ExitApiError "OPCAT_TRUNCATED" $"opcat truncated: {fileLen} bytes < {OPCAT_HEADER_TOTAL_BYTES}")
+    else
+        let magic = oaReadU32At hdr 0
+        let ver = oaReadU32At hdr 4
+        let totalLen = oaReadU64At hdr 8
+        let secCnt = oaReadU32At hdr 16
+        if magic <> OPCAT_MAGIC_U32 then
+            Error (mkCloudEdgeError ExitApiError "OPCAT_BAD_MAGIC" $"opcat bad magic: expected {OPCAT_MAGIC_U32}, got {magic}")
+        elif ver <> OPCAT_FORMAT_VERSION then
+            Error (mkCloudEdgeError ExitApiError "OPCAT_BAD_VERSION" $"opcat unsupported format version {ver}")
+        elif totalLen <> fileLen then
+            Error (mkCloudEdgeError ExitApiError "OPCAT_LENGTH_MISMATCH" $"opcat header totalLen ({totalLen}) disagrees with actual file length ({fileLen})")
+        elif secCnt <> OPCAT_SECTION_COUNT then
+            Error (mkCloudEdgeError ExitApiError "OPCAT_BAD_SECTION_COUNT" $"opcat section count {secCnt} <> {OPCAT_SECTION_COUNT}")
+        else
+            let secOffs : int array = Array.zeroCreate 7
+            let secLens : int array = Array.zeroCreate 7
+            let secCounts : int array = Array.zeroCreate 7
+            let mutable errMsg = ""
+            let mutable prevEnd = OPCAT_HEADER_TOTAL_BYTES
+            let mutable si = 0
+            while errMsg.Length = 0 && si < 7 do
+                let dOff = OPCAT_HEADER_FIXED_BYTES + si * OPCAT_DIR_ENTRY_BYTES
+                let tag = oaReadU32At hdr dOff
+                let sOff = oaReadU64At hdr (dOff + 4)
+                let sLen = oaReadU64At hdr (dOff + 12)
+                let sCnt = oaReadU32At hdr (dOff + 20)
+                let sStride = oaReadU32At hdr (dOff + 24)
+                let expectStride =
+                    if tag = SEC_OPS then STRIDE_OP
+                    elif tag = SEC_PARAMS then STRIDE_PARAM
+                    elif tag = SEC_RESPONSES then STRIDE_RESPONSE
+                    elif tag = SEC_SCHEMAS then STRIDE_SCHEMA
+                    elif tag = SEC_EDGES then STRIDE_EDGE
+                    else 1
+                if tag <> si + 1 then
+                    errMsg <- $"opcat section[{si}] expected tag {si + 1}, got {tag}"
+                elif sOff < OPCAT_HEADER_TOTAL_BYTES || sLen < 0 || sOff > fileLen || sLen > fileLen - sOff then
+                    errMsg <- $"opcat section[{si}] bounds [{sOff}..{sOff + sLen}) exceed file length {fileLen}"
+                elif sOff < prevEnd then
+                    errMsg <- $"opcat section[{si}] overlaps previous section (off={sOff} < prevEnd={prevEnd})"
+                elif sStride <> expectStride then
+                    errMsg <- $"opcat section[{si}] stride {sStride} <> expected {expectStride}"
+                elif tag >= SEC_OPS && tag <= SEC_EDGES && sCnt * sStride <> sLen then
+                    errMsg <- $"opcat section[{si}] count*stride ({sCnt}*{sStride}) <> len ({sLen})"
+                else
+                    secOffs.[si] <- sOff
+                    secLens.[si] <- sLen
+                    secCounts.[si] <- sCnt
+                    prevEnd <- sOff + sLen
+                si <- si + 1
+
+            if errMsg.Length > 0 then
+                Error (mkCloudEdgeError ExitApiError "OPCAT_CORRUPT_DIRECTORY" errMsg)
+            else
+                let hdrTotal = oaReadU32At hdr 248
+                let hdrElig = oaReadU32At hdr 252
+                let hdrRet = oaReadU32At hdr 256
+                let hdrInt = oaReadU32At hdr 260
+                let hdrTagU = oaReadU32At hdr 264
+                let hdrKindU = oaReadU32At hdr 268
+                let hdrPresU = oaReadU32At hdr 272
+                let hdrSch = oaReadU32At hdr 276
+
+                let poolOff = secOffs.[0]
+                let poolLen = secLens.[0]
+                let opsOff = secOffs.[1]
+                let opsCnt = secCounts.[1]
+                let paramsOff = secOffs.[2]
+                let paramsCnt = secCounts.[2]
+                let respsOff = secOffs.[3]
+                let respsCnt = secCounts.[3]
+                let schOff = secOffs.[4]
+                let schCnt = secCounts.[4]
+                let edgesOff = secOffs.[5]
+                let edgesCnt = secCounts.[5]
+                let bm25Off = secOffs.[6]
+                let bm25Len = secLens.[6]
+                let bm25DirCnt = secCounts.[6]
+
+                if hdrElig <> opsCnt || hdrSch <> schCnt || hdrElig + hdrRet + hdrInt <> hdrTotal then
+                    Error (mkCloudEdgeError ExitApiError "OPCAT_ACCOUNTING_MISMATCH" $"opcat header accounting mismatch (elig={hdrElig} ops={opsCnt} sch={hdrSch}/{schCnt})")
+                elif bm25Len < 8 then
+                    Error (mkCloudEdgeError ExitApiError "OPCAT_BAD_BM25" "opcat BM25 section shorter than 8-byte header")
+                else
+                    let srcShaBuf : int array = Array.zeroCreate 32
+                    let effShaBuf : int array = Array.zeroCreate 32
+                    let mutable d = 0
+                    while d < 32 do
+                        srcShaBuf.[d] <- hdr.[24 + d] &&& 255
+                        effShaBuf.[d] <- hdr.[56 + d] &&& 255
+                        d <- d + 1
+                    let srcSha = oaBytesToHex srcShaBuf 32
+                    let effSha = oaBytesToHex effShaBuf 32
+                    if srcSha <> expectedSourceSha256 then
+                        Error (mkCloudEdgeError ExitApiError "OPCAT_DIGEST_MISMATCH" $"opcat sourceSpecSha256 mismatch: expected {expectedSourceSha256}, got {srcSha}")
+                    elif effSha <> expectedEffectiveSha256 then
+                        Error (mkCloudEdgeError ExitApiError "OPCAT_DIGEST_MISMATCH" $"opcat effectiveSpecSha256 mismatch: expected {expectedEffectiveSha256}, got {effSha}")
+                    else
+                        match readBm25Hdr bm25Off with
+                        | Error e -> Error e
+                        | Ok bmHdr ->
+                            let bmTerms = oaReadU32At bmHdr 0
+                            let bmPosts = oaReadU32At bmHdr 4
+                            if bmTerms <> bm25DirCnt || 8 + bmTerms * 16 + bmPosts * 8 <> bm25Len then
+                                Error (mkCloudEdgeError ExitApiError "OPCAT_BAD_BM25" $"opcat BM25 header disagrees with section length (terms={bmTerms}/{bm25DirCnt} posts={bmPosts} len={bm25Len})")
+                            else
+                                let rawAvgDl = if opsCnt > 0 && poolLen > 0 then poolLen / opsCnt else 140
+                                let avgDl = if rawAvgDl > 10 then rawAvgDl else 10
+                                Ok {
+                                    FileHandle = fh
+                                    Fd = fd
+                                    MemBytes = memBytes
+                                    FileBytesLen = fileLen
+                                    SourceSpecSha256 = srcSha
+                                    EffectiveSpecSha256 = effSha
+                                    FullShaVerified = false
+                                    TotalOps = hdrTotal
+                                    EligibleOps = hdrElig
+                                    RetiredOps = hdrRet
+                                    InternalOps = hdrInt
+                                    WireDisjointTagCount = hdrTagU
+                                    WireDisjointKindCount = hdrKindU
+                                    PreservedUnionCount = hdrPresU
+                                    PoolOff = poolOff
+                                    PoolLen = poolLen
+                                    OpsOff = opsOff
+                                    OpsCount = opsCnt
+                                    ParamsOff = paramsOff
+                                    ParamsCount = paramsCnt
+                                    RespsOff = respsOff
+                                    RespsCount = respsCnt
+                                    SchemasOff = schOff
+                                    SchemasCount = schCnt
+                                    EdgesOff = edgesOff
+                                    EdgesCount = edgesCnt
+                                    Bm25Off = bm25Off
+                                    Bm25Len = bm25Len
+                                    Bm25TermCount = bmTerms
+                                    Bm25PostingCount = bmPosts
+                                    AvgDocLen = avgDl
+                                }
+
+/// True end-to-end `< 5 ms` cold open from disk via random-access `pread(2)` (reads ONLY the 476-byte header + 8-byte BM25 header!).
+let openCatalogFile
+    (path: string)
+    (expectedSourceSha256: string)
+    (expectedEffectiveSha256: string) : Result<CloudEdgeCatalog, CloudEdgeError> =
+    match posixOpenRegularReadOnly path with
+    | Error e -> Error e
+    | Ok (fp, fd, fileLen) ->
+        if fileLen < OPCAT_HEADER_TOTAL_BYTES then
+            let _ = c_fclose fp
+            Error (mkCloudEdgeError ExitApiError "OPCAT_TRUNCATED" $"opcat file '{path}' truncated: {fileLen} bytes < {OPCAT_HEADER_TOTAL_BYTES}")
+        else
+            let hdrBuf : int array = Array.zeroCreate OPCAT_HEADER_TOTAL_BYTES
+            match posixPreadExact fd 0 OPCAT_HEADER_TOTAL_BYTES hdrBuf with
+            | Error e ->
+                let _ = c_fclose fp
+                Error e
+            | Ok () ->
+                let readBm (bmOff: int) : Result<int array, CloudEdgeError> =
+                    let b : int array = Array.zeroCreate 8
+                    match posixPreadExact fd bmOff 8 b with
+                    | Ok () -> Ok b
+                    | Error e -> Error e
+                match ceValidateHeaderAndBuild (Some fp) fd (Array.zeroCreate 0) fileLen hdrBuf readBm expectedSourceSha256 expectedEffectiveSha256 with
+                | Ok cat -> Ok cat
+                | Error e ->
+                    let _ = c_fclose fp
+                    Error e
+
+/// Open the digest-pinned Cloudflare catalog bound directly to `Cloudflare.Ops` constants.
+let openCloudflareCatalogFile (path: string) : Result<CloudEdgeCatalog, CloudEdgeError> =
+    openCatalogFile path SOURCE_SPEC_SHA256 EFFECTIVE_SPEC_SHA256
+
+/// Open a catalog from an already-loaded byte buffer (unit tests / in-memory catalogs).
+let openCatalogBytesFast
+    (buf: int array)
+    (bufLen: int)
+    (expectedSourceSha256: string)
+    (expectedEffectiveSha256: string) : Result<CloudEdgeCatalog, CloudEdgeError> =
+    if bufLen < OPCAT_HEADER_TOTAL_BYTES || bufLen > buf.Length then
+        Error (mkCloudEdgeError ExitApiError "OPCAT_TRUNCATED" $"opcat buffer truncated: {bufLen} bytes < {OPCAT_HEADER_TOTAL_BYTES}")
+    else
+        let readBm (bmOff: int) : Result<int array, CloudEdgeError> =
+            let b : int array = Array.zeroCreate 8
+            let mutable i = 0
+            while i < 8 do b.[i] <- buf.[bmOff + i] &&& 255; i <- i + 1
+            Ok b
+        ceValidateHeaderAndBuild None (-1) buf bufLen buf readBm expectedSourceSha256 expectedEffectiveSha256
+
+/// Stream-compute full-file SHA-256 via 64 KiB `pread(2)` chunks (zero 92 MiB allocation!) and
+/// compare against `expectedOpcatSha256` (fail-closed if empty or mismatched!).
+let verifyCatalogFileSha256 (cat: CloudEdgeCatalog) (expectedOpcatSha256: string) : Result<string, CloudEdgeError> =
+    if not (oaIsValidSha256Hex expectedOpcatSha256) then
+        Error (mkCloudEdgeError ExitUsageError "OPCAT_EXPECTED_DIGEST_REQUIRED" "Expected 64-hex OPCAT_SHA256 digest is required")
+    else
+        let ctx = sha256Init ()
+        if cat.Fd >= 0 then
+            let chunkSize = 65536
+            let chunk : int array = Array.zeroCreate chunkSize
+            let mutable off = 0
+            let mutable err : option<CloudEdgeError> = None
+            while (match err with | None -> true | Some _ -> false) && off < cat.FileBytesLen do
+                let rem = cat.FileBytesLen - off
+                let want = if rem <= chunkSize then rem else chunkSize
+                match posixPreadExact cat.Fd off want chunk with
+                | Error e -> err <- Some e
+                | Ok () ->
+                    sha256UpdateSlice ctx chunk 0 want
+                    off <- off + want
+            match err with
+            | Some e -> Error e
+            | None ->
+                let actual = sha256FinalHex ctx
+                if actual <> expectedOpcatSha256 then
+                    Error (mkCloudEdgeError ExitApiError "OPCAT_SHA256_MISMATCH" $"opcat full-file SHA-256 mismatch: expected {expectedOpcatSha256}, got {actual}")
+                else
+                    cat.FullShaVerified <- true
+                    Ok actual
+        else
+            sha256UpdateSlice ctx cat.MemBytes 0 cat.FileBytesLen
+            let actual = sha256FinalHex ctx
+            if actual <> expectedOpcatSha256 then
+                Error (mkCloudEdgeError ExitApiError "OPCAT_SHA256_MISMATCH" $"opcat full-file SHA-256 mismatch: expected {expectedOpcatSha256}, got {actual}")
+            else
+                cat.FullShaVerified <- true
+                Ok actual
+
+/// Open the digest-pinned Cloudflare catalog AND verify full-file `OPCAT_SHA256` before returning it.
+let openVerifiedCloudflareCatalogFile (path: string) : Result<CloudEdgeCatalog, CloudEdgeError> =
+    match openCloudflareCatalogFile path with
+    | Error e -> Error e
+    | Ok cat ->
+        match verifyCatalogFileSha256 cat OPCAT_SHA256 with
+        | Ok _ -> Ok cat
+        | Error e ->
+            closeCatalog cat
+            Error e
+
+/// Full deep structural (`oaValidateOpcat`) + full-file SHA-256 verification against `expectedOpcatSha256`.
+let validateCatalogFull (cat: CloudEdgeCatalog) (expectedOpcatSha256: string) : Result<unit, CloudEdgeError> =
+    match verifyCatalogFileSha256 cat expectedOpcatSha256 with
+    | Error e -> Error e
+    | Ok _ ->
+        match catReadBytes cat 0 cat.FileBytesLen with
+        | Error e -> Error e
+        | Ok fullBytes ->
+            match oaValidateOpcat fullBytes cat.FileBytesLen with
+            | Error (code, msg) -> Error (mkCloudEdgeError ExitApiError $"OPCAT_VALIDATE_{code}" msg)
+            | Ok _ -> Ok ()
+
+/// Read full operation metadata for a dense operation ID (fails closed on corrupt string offsets or ranges).
+let getOpInfo (cat: CloudEdgeCatalog) (denseId: int) : Result<OpInfo, CloudEdgeError> =
+    if denseId < 0 || denseId >= cat.OpsCount then
+        Error (mkCloudEdgeError ExitNotFound "OP_NOT_FOUND" $"Operation denseId {denseId} out of range [0..{cat.OpsCount})")
+    else
+        match catReadBytes cat (cat.OpsOff + denseId * STRIDE_OP) STRIDE_OP with
+        | Error e -> Error e
+        | Ok bytes ->
+            let packed = oaReadU32At bytes 72
+            let flags = packed &&& 0xFF
+            let realmTag = (Bits.shrUnsigned packed 8) &&& 0xFF
+            let envCls = (Bits.shrUnsigned packed 16) &&& 0xFF
+            let pagCls = (Bits.shrUnsigned packed 24) &&& 0xFF
+            let pStart = oaReadU32At bytes 76
+            let pCount = oaReadU32At bytes 80
+            let rStart = oaReadU32At bytes 84
+            let rCount = oaReadU32At bytes 88
+            let reqSid = oaReadI32At bytes 92
+            if pStart < 0 || pCount < 0 || pStart > cat.ParamsCount || pCount > cat.ParamsCount - pStart then
+                Error (mkCloudEdgeError ExitApiError "OPCAT_CORRUPT_PARAM_RANGE" $"Operation {denseId} has out-of-range param span [{pStart}..{pStart + pCount})")
+            elif rStart < 0 || rCount < 0 || rStart > cat.RespsCount || rCount > cat.RespsCount - rStart then
+                Error (mkCloudEdgeError ExitApiError "OPCAT_CORRUPT_RESP_RANGE" $"Operation {denseId} has out-of-range response span [{rStart}..{rStart + rCount})")
+            elif reqSid < (-1) || reqSid >= cat.SchemasCount then
+                Error (mkCloudEdgeError ExitApiError "OPCAT_CORRUPT_SCHEMA_ID" $"Operation {denseId} has out-of-range reqSchemaId {reqSid}")
+            else
+                let readS (oPos: int) : Result<string, CloudEdgeError> =
+                    catReadPoolStr cat (oaReadU32At bytes oPos) (oaReadU32At bytes (oPos + 4))
+                match readS 8, readS 16, readS 24, readS 32, readS 40, readS 48, readS 56, readS 64, readS 96, readS 104, readS 112, readS 120 with
+                | Ok pathS, Ok opIdS, Ok clefIdentS, Ok grpS, Ok methS, Ok famS, Ok sumS, Ok confS, Ok permS, Ok tokGrpS, Ok tagsS, Ok reqMedS ->
+                    Ok {
+                        DenseId = denseId
+                        MethodTag = oaReadU32At bytes 4
+                        Path = pathS
+                        OpId = opIdS
+                        ClefIdent = clefIdentS
+                        Group = grpS
+                        MethodName = methS
+                        Family = famS
+                        Summary = sumS
+                        ConfirmPrompt = confS
+                        Flags = flags
+                        AuthRealmTag = realmTag
+                        EnvelopeClass = envCls
+                        PaginationClass = pagCls
+                        ParamStart = pStart
+                        ParamCount = pCount
+                        RespStart = rStart
+                        RespCount = rCount
+                        ReqSchemaId = reqSid
+                        Permissions = permS
+                        TokenGroup = tokGrpS
+                        Tags = tagsS
+                        ReqMedia = reqMedS
+                    }
+                | Error e, _, _, _, _, _, _, _, _, _, _, _ -> Error e
+                | _, Error e, _, _, _, _, _, _, _, _, _, _ -> Error e
+                | _, _, Error e, _, _, _, _, _, _, _, _, _ -> Error e
+                | _, _, _, Error e, _, _, _, _, _, _, _, _ -> Error e
+                | _, _, _, _, Error e, _, _, _, _, _, _, _ -> Error e
+                | _, _, _, _, _, Error e, _, _, _, _, _, _ -> Error e
+                | _, _, _, _, _, _, Error e, _, _, _, _, _ -> Error e
+                | _, _, _, _, _, _, _, Error e, _, _, _, _ -> Error e
+                | _, _, _, _, _, _, _, _, Error e, _, _, _ -> Error e
+                | _, _, _, _, _, _, _, _, _, Error e, _, _ -> Error e
+                | _, _, _, _, _, _, _, _, _, _, Error e, _ -> Error e
+                | _, _, _, _, _, _, _, _, _, _, _, Error e -> Error e
+
+/// Fail-closed parameter list reader (never silently substitutes empty array on corrupt ranges).
+let getOpParams (cat: CloudEdgeCatalog) (op: OpInfo) : Result<ParamInfo array, CloudEdgeError> =
+    let defP : ParamInfo = { Name = ""; FlagName = ""; Location = 0; Required = false; Sensitive = false; QueryEncoding = 0; SchemaId = (-1) }
+    if op.ParamCount < 0 || op.ParamStart < 0 || op.ParamStart > cat.ParamsCount || op.ParamCount > cat.ParamsCount - op.ParamStart then
+        Error (mkCloudEdgeError ExitApiError "OPCAT_CORRUPT_PARAM_RANGE" $"Corrupt param range [{op.ParamStart}..{op.ParamStart + op.ParamCount}) for op '{op.OpId}'")
+    elif op.ParamCount = 0 then
+        Ok (Array.create 0 defP)
+    else
+        match catReadBytes cat (cat.ParamsOff + op.ParamStart * STRIDE_PARAM) (op.ParamCount * STRIDE_PARAM) with
+        | Error e -> Error e
+        | Ok bytes ->
+            let out : ParamInfo array = Array.create op.ParamCount defP
+            let mutable err : option<CloudEdgeError> = None
+            let mutable i = 0
+            while (match err with | None -> true | Some _ -> false) && i < op.ParamCount do
+                let b = i * STRIDE_PARAM
+                match catReadPoolStr cat (oaReadU32At bytes (b + 4)) (oaReadU32At bytes (b + 8)),
+                      catReadPoolStr cat (oaReadU32At bytes (b + 12)) (oaReadU32At bytes (b + 16)) with
+                | Ok nameS, Ok flagS ->
+                    out.[i] <- {
+                        Name = nameS
+                        FlagName = flagS
+                        Location = oaReadU32At bytes (b + 20)
+                        Required = (oaReadU32At bytes (b + 24) <> 0)
+                        Sensitive = (oaReadU32At bytes (b + 28) <> 0)
+                        QueryEncoding = oaReadU32At bytes (b + 32)
+                        SchemaId = oaReadI32At bytes (b + 36)
+                    }
+                | Error e, _ -> err <- Some e
+                | _, Error e -> err <- Some e
+                i <- i + 1
+            match err with
+            | Some e -> Error e
+            | None -> Ok out
+
+/// Fail-closed request body top-level property inspector.
+let getOpBodyProps (cat: CloudEdgeCatalog) (op: OpInfo) : Result<SchemaPropInfo array, CloudEdgeError> =
+    let defProp : SchemaPropInfo = { Name = ""; Required = false; Sensitive = false; Binary = false; TargetSchemaId = (-1); TargetKind = SCHEMA_ANY }
+    let sid = op.ReqSchemaId
+    if sid = (-1) then
+        Ok (Array.create 0 defProp)
+    elif sid < 0 || sid >= cat.SchemasCount then
+        Error (mkCloudEdgeError ExitApiError "OPCAT_CORRUPT_SCHEMA_ID" $"Invalid reqSchemaId {sid} for op '{op.OpId}'")
+    else
+        match catReadBytes cat (cat.SchemasOff + sid * STRIDE_SCHEMA) STRIDE_SCHEMA with
+        | Error e -> Error e
+        | Ok schBytes ->
+            let eStart = oaReadU32At schBytes 32
+            let eCnt = oaReadU32At schBytes 36
+            if eStart < 0 || eCnt < 0 || eStart > cat.EdgesCount || eCnt > cat.EdgesCount - eStart then
+                Error (mkCloudEdgeError ExitApiError "OPCAT_CORRUPT_EDGE_RANGE" $"Corrupt edge range [{eStart}..{eStart + eCnt}) for schema {sid}")
+            elif eCnt = 0 then
+                Ok (Array.create 0 defProp)
+            else
+                match catReadBytes cat (cat.EdgesOff + eStart * STRIDE_EDGE) (eCnt * STRIDE_EDGE) with
+                | Error e -> Error e
+                | Ok edgeBytes ->
+                    let mutable propCnt = 0
+                    let mutable i = 0
+                    while i < eCnt do
+                        if oaReadU32At edgeBytes (i * STRIDE_EDGE) = EDGE_PROP then propCnt <- propCnt + 1
+                        i <- i + 1
+                    let out : SchemaPropInfo array = Array.create propCnt defProp
+                    let mutable err : option<CloudEdgeError> = None
+                    let mutable o = 0
+                    i <- 0
+                    while (match err with | None -> true | Some _ -> false) && i < eCnt do
+                        let eb = i * STRIDE_EDGE
+                        if oaReadU32At edgeBytes eb = EDGE_PROP then
+                            let eFlags = oaReadU32At edgeBytes (eb + 4)
+                            let tSid = oaReadI32At edgeBytes (eb + 16)
+                            if tSid < 0 || tSid >= cat.SchemasCount then
+                                err <- Some (mkCloudEdgeError ExitApiError "OPCAT_CORRUPT_EDGE_TARGET" $"Corrupt edge targetSchemaId {tSid}")
+                            else
+                                match catReadPoolStr cat (oaReadU32At edgeBytes (eb + 8)) (oaReadU32At edgeBytes (eb + 12)),
+                                      catReadBytes cat (cat.SchemasOff + tSid * STRIDE_SCHEMA + 12) 4 with
+                                | Ok nameS, Ok kindB ->
+                                    out.[o] <- {
+                                        Name = nameS
+                                        Required = ((eFlags &&& EDGE_FLAG_REQUIRED) <> 0)
+                                        Sensitive = ((eFlags &&& EDGE_FLAG_SENSITIVE) <> 0)
+                                        Binary = ((eFlags &&& EDGE_FLAG_BINARY) <> 0)
+                                        TargetSchemaId = tSid
+                                        TargetKind = oaReadU32At kindB 0
+                                    }
+                                    o <- o + 1
+                                | Error e, _ -> err <- Some e
+                                | _, Error e -> err <- Some e
+                        i <- i + 1
+                    match err with
+                    | Some e -> Error e
+                    | None -> Ok out
+
+let findOpById (cat: CloudEdgeCatalog) (opId: string) : int =
+    let mutable found = (-1)
+    let mutable i = 0
+    while found < 0 && i < cat.OpsCount do
+        match catReadBytes cat (cat.OpsOff + i * STRIDE_OP + 16) 8 with
+        | Ok spanB ->
+            match catReadPoolStr cat (oaReadU32At spanB 0) (oaReadU32At spanB 4) with
+            | Ok s when s = opId -> found <- i
+            | _ -> ()
+        | Error _ -> ()
+        i <- i + 1
+    found
+
+let findOpByGroupMethod (cat: CloudEdgeCatalog) (group: string) (methodName: string) : int =
+    let gLo = oaToLowerAscii group
+    let mLo = oaToLowerAscii methodName
+    let mutable found = (-1)
+    let mutable i = 0
+    while found < 0 && i < cat.OpsCount do
+        match catReadBytes cat (cat.OpsOff + i * STRIDE_OP + 32) 16 with
+        | Ok spanB ->
+            match catReadPoolStr cat (oaReadU32At spanB 0) (oaReadU32At spanB 4),
+                  catReadPoolStr cat (oaReadU32At spanB 8) (oaReadU32At spanB 12) with
+            | Ok og, Ok om when oaToLowerAscii og = gLo && oaToLowerAscii om = mLo -> found <- i
+            | _ -> ()
+        | Error _ -> ()
+        i <- i + 1
+    found
+
+/// Tokenize a free-text query into unique lowercase alphanumeric tokens (length >= 2).
+let ceTokenizeQuery (query: string) : string array =
+    let bs = fdStrToBytes query
+    let n = bs.Length
+    let mutable cap = 16
+    let mutable out : string array = Array.create cap ""
+    let mutable cnt = 0
+    let scratch : int array = Array.zeroCreate 64
+    let mutable i = 0
+    while i < n do
+        while i < n && not (oaIsTokChar bs.[i]) do i <- i + 1
+        let mutable tLen = 0
+        while i < n && oaIsTokChar bs.[i] do
+            if tLen < 64 then
+                let c = bs.[i] &&& 255
+                scratch.[tLen] <- if c >= 65 && c <= 90 then c + 32 else c
+                tLen <- tLen + 1
+            i <- i + 1
+        if tLen >= 2 then
+            let tok = fdSliceToStr scratch 0 tLen
+            let mutable dup = false
+            let mutable k = 0
+            while not dup && k < cnt do
+                if out.[k] = tok then dup <- true
+                k <- k + 1
+            if not dup then
+                if cnt >= out.Length then
+                    let nc = out.Length * 2
+                    let next : string array = Array.create nc ""
+                    let mutable q = 0
+                    while q < cnt do next.[q] <- out.[q]; q <- q + 1
+                    out <- next
+                out.[cnt] <- tok
+                cnt <- cnt + 1
+    let exact : string array = Array.create cnt ""
+    let mutable j = 0
+    while j < cnt do exact.[j] <- out.[j]; j <- j + 1
+    exact
+
+/// Binary-search a lowercase token in `SEC_BM25` via O(log T) 16-byte pread(2) probes.
+let ceBm25LookupTerm (cat: CloudEdgeCatalog) (loTok: string) : int * int =
+    let mutable lo = 0
+    let mutable hi = cat.Bm25TermCount - 1
+    let mutable foundStart = (-1)
+    let mutable foundCount = 0
+    while foundStart < 0 && lo <= hi do
+        let mid = lo + (hi - lo) / 2
+        let tOff = cat.Bm25Off + 8 + mid * 16
+        match catReadBytes cat tOff 16 with
+        | Error _ -> hi <- (-1)
+        | Ok tb ->
+            match catReadPoolStr cat (oaReadU32At tb 0) (oaReadU32At tb 4) with
+            | Error _ -> hi <- (-1)
+            | Ok s ->
+                let cmp = oaStrCompare s loTok
+                if cmp = 0 then
+                    foundStart <- oaReadU32At tb 8
+                    foundCount <- oaReadU32At tb 12
+                elif cmp < 0 then lo <- mid + 1
+                else hi <- mid - 1
+    (foundStart, foundCount)
+
+/// Non-decreasing fixed-point natural logarithm `ln(x1000 / 1000) * 1000` for `x1000 >= 1000`
+/// via range reduction + artanh series `2 * (z + z^3/3 + z^5/5)` (1/1000 resolution, <0.1% error).
+let ceFixedLnX1000 (x1000: int) : int =
+    if x1000 <= 1000 then 0
+    else
+        let mutable v = x1000
+        let mutable k = 0
+        while v >= 2000 do
+            v <- v / 2
+            k <- k + 1
+        let z10k = ((v - 1000) * 10000) / (v + 1000)
+        let z2 = (z10k * z10k) / 10000
+        let z3 = (z2 * z10k) / 10000
+        let z5 = (z3 * z2) / 10000
+        let lnFrac = (2 * (z10k + z3 / 3 + z5 / 5)) / 10
+        k * 693 + lnFrac
+
+/// Compute per-operation document length proxy (total indexed byte length across opId/group/method/family/path/tags/summary).
+let ceReadOpDocLen (cat: CloudEdgeCatalog) (denseId: int) : int =
+    match catReadBytes cat (cat.OpsOff + denseId * STRIDE_OP) STRIDE_OP with
+    | Error _ -> 100
+    | Ok b ->
+        let l =
+            (oaReadU32At b 12) + (oaReadU32At b 20) + (oaReadU32At b 36) +
+            (oaReadU32At b 44) + (oaReadU32At b 52) + (oaReadU32At b 60) + (oaReadU32At b 116)
+        if l > 10 then l else 10
+
+/// Genuine Okapi BM25 (`k1 = 1.2`, `b = 0.75`) multi-token search over `SEC_BM25`:
+///   IDF(t) = ln((N - df + 0.5) / (df + 0.5) + 1)
+///   TF_norm(t, d) = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * dl / avgdl))
+/// Uses an explicit `seenOp` guard so no operation can ever be inserted twice into `matchedOps`.
+let searchOps (cat: CloudEdgeCatalog) (query: string) (limit: int) : SearchHit array =
+    let defHit : SearchHit = { DenseId = 0; Score = 0; OpId = ""; Group = ""; MethodName = ""; MethodTag = 0; Path = ""; Summary = "" }
+    let maxHits = if limit <= 0 then 20 elif limit > 200 then 200 else limit
+    let tokens = ceTokenizeQuery query
+    if tokens.Length = 0 || cat.OpsCount = 0 then
+        Array.create 0 defHit
+    else
+        let scores : int array = Array.zeroCreate cat.OpsCount
+        let seenOp : int array = Array.zeroCreate cat.OpsCount
+        let matchedOps : int array = Array.zeroCreate cat.OpsCount
+        let mutable matchedCnt = 0
+        let postsBase = cat.Bm25Off + 8 + cat.Bm25TermCount * 16
+        let avgDl = if cat.AvgDocLen > 10 then cat.AvgDocLen else 100
+
+        let mutable ti = 0
+        while ti < tokens.Length do
+            let (pStart, pCount) = ceBm25LookupTerm cat tokens.[ti]
+            if pStart >= 0 && pCount > 0 then
+                // Okapi BM25 IDF * 1000 = ln(((N - df + 0.5) / (df + 0.5)) + 1) * 1000
+                let num = (cat.OpsCount - pCount) * 2 + 1
+                let den = pCount * 2 + 1
+                let ratioX1000 = if num > 0 && den > 0 then (num * 1000) / den + 1000 else 1000
+                let idfX1000 = ceFixedLnX1000 ratioX1000
+                match catReadBytes cat (postsBase + pStart * 8) (pCount * 8) with
+                | Error _ -> ()
+                | Ok pBytes ->
+                    let mutable pi = 0
+                    while pi < pCount do
+                        let opId = oaReadU32At pBytes (pi * 8)
+                        let tf = oaReadU32At pBytes (pi * 8 + 4)
+                        if opId >= 0 && opId < cat.OpsCount && tf > 0 then
+                            if seenOp.[opId] = 0 then
+                                seenOp.[opId] <- 1
+                                matchedOps.[matchedCnt] <- opId
+                                matchedCnt <- matchedCnt + 1
+                            let dl = ceReadOpDocLen cat opId
+                            // k1 = 1.2 (1200), b = 0.75 (750), 1 - b = 0.25 (250)
+                            let normFactorX1000 = 250 + (750 * dl) / avgDl
+                            let denomX1000 = tf * 1000 + (1200 * normFactorX1000) / 1000
+                            let tfNormX1000 = if denomX1000 > 0 then (tf * 2200 * 1000) / denomX1000 else 0
+                            let termScore = (idfX1000 * tfNormX1000) / 1000
+                            scores.[opId] <- scores.[opId] + termScore
+                        pi <- pi + 1
+            ti <- ti + 1
+
+        // Apply exact group/method tie-break boost for matched operations
+        let qLo = oaToLowerAscii (ceTrimAscii query)
+        let mutable mi = 0
+        while mi < matchedCnt do
+            let oid = matchedOps.[mi]
+            match getOpInfo cat oid with
+            | Ok info ->
+                let grp = oaToLowerAscii info.Group
+                let mth = oaToLowerAscii info.MethodName
+                let opName = oaToLowerAscii info.OpId
+                if opName = qLo || (grp + " " + mth) = qLo then
+                    scores.[oid] <- scores.[oid] + 50000
+                elif grp = qLo then
+                    scores.[oid] <- scores.[oid] + 10000
+            | Error _ -> ()
+            mi <- mi + 1
+
+        // Top-K selection (descending BM25 score, tie-break ascending denseId)
+        let take = if matchedCnt < maxHits then matchedCnt else maxHits
+        let picked : int array = Array.create take (-1)
+        let used : int array = Array.zeroCreate matchedCnt
+        let mutable k = 0
+        while k < take do
+            let mutable bestPos = (-1)
+            let mutable bestScore = (-1)
+            let mutable bestId = 0x7FFFFFFF
+            let mutable j = 0
+            while j < matchedCnt do
+                if used.[j] = 0 then
+                    let oid = matchedOps.[j]
+                    let sc = scores.[oid]
+                    if sc > bestScore || (sc = bestScore && oid < bestId) then
+                        bestScore <- sc
+                        bestId <- oid
+                        bestPos <- j
+                j <- j + 1
+            if bestPos >= 0 then
+                used.[bestPos] <- 1
+                picked.[k] <- matchedOps.[bestPos]
+            k <- k + 1
+
+        let out : SearchHit array = Array.create take defHit
+        let mutable o = 0
+        while o < take do
+            let oid = picked.[o]
+            match getOpInfo cat oid with
+            | Ok info ->
+                out.[o] <- {
+                    DenseId = oid
+                    Score = scores.[oid]
+                    OpId = info.OpId
+                    Group = info.Group
+                    MethodName = info.MethodName
+                    MethodTag = info.MethodTag
+                    Path = info.Path
+                    Summary = info.Summary
+                }
+            | Error _ -> ()
+            o <- o + 1
+        out

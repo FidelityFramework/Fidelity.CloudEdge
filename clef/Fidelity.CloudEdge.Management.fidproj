@@ -1,0 +1,39 @@
+# Pure-NTU Clef Layer 0-1 Cloudflare Management Library (Fidelity.CloudEdge #1).
+# Consumes Farscape-generated PosixSys + Cloudflare.Ops, Farscape.OpenApi (.opcat),
+# Fidelity.Platform HTTP/1.1 + TlsTransport, and Fidelity.Cryptography.Hash (Md5).
+# Zero .NET, zero C shims, zero Console output in library code.
+
+[package]
+name = "Fidelity.CloudEdge.Management"
+version = "0.1.0"
+description = "Pure-NTU Clef Cloudflare Management Layer 0-1: auth realms, 0600 credentials loader, R2 SigV4/MD5, fail-closed envelope classifier, retry engine, <5ms .opcat catalog executor, BM25 search, and pagination."
+
+[compilation]
+target = "library"
+
+[platform]
+os = "linux"
+arch = "x86_64"
+word_size = 64
+
+[dependencies]
+Fidelity.CloudEdge.Contracts = { path = "./Fidelity.CloudEdge.Contracts.fidproj" }
+Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+Farscape.OpenApi = { path = "../../Farscape/clef/Farscape.OpenApi.fidproj" }
+Fidelity.Platform.Http.Protocol = { path = "../../Fidelity.Platform/Protocols/Http/Fidelity.Platform.Http.Protocol.fidproj" }
+Fidelity.Platform.Http.Linux = { path = "../../Fidelity.Platform/Environments/Linux/x86_64/Http/Fidelity.Platform.Http.Linux.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../../Fidelity.Cryptography/src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+
+[build]
+output = "fidelity_cloudedge_management"
+output_kind = "library"
+sources = [
+    "Generated/PosixSys.clef",
+    "Generated/Cloudflare.Ops.clef",
+    "CloudEdgeCreds.clef",
+    "CloudEdgeSigV4.clef",
+    "CloudEdgeEnvelope.clef",
+    "CloudEdgeRetry.clef",
+    "CloudEdgeCatalog.clef",
+    "CloudEdgeExecutor.clef"
+]
