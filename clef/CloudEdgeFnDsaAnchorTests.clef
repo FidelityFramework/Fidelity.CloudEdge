@@ -1,0 +1,130 @@
+///{ Pure-NTU Clef Edge FN-DSA Verifier CLI & Discriminating Control Suite (Fidelity.Cryptography #22).
+     Verify-only edge executable: accepts live console-minted FN-DSA trust anchors and presentations
+     via --verify or --verify-with-negatives and runs fail-closed discriminating controls.
+}///
+module Fidelity.CloudEdge.FnDsaAnchorTests
+
+open Fidelity.CloudEdge.Contracts
+open Fidelity.CloudEdge.FnDsaAnchor
+open Fidelity.Cryptography.Signature.FnDsaVerifyMcu
+
+let flipFirstHexByte (hex: string) : string =
+    let bs = String.toBytes hex
+    let out : int array = Array.zeroCreate bs.Length
+    let mutable i = 0
+    while i < bs.Length do
+        out.[i] <- bs.[i]
+        i <- i + 1
+    if out.Length >= 4 then
+        out.[2] <- if out.[2] = 48 then 49 else 48
+    String.fromBytes out
+
+let flipLastHexByte (hex: string) : string =
+    let bs = String.toBytes hex
+    let out : int array = Array.zeroCreate bs.Length
+    let mutable i = 0
+    while i < bs.Length do
+        out.[i] <- bs.[i]
+        i <- i + 1
+    if out.Length >= 2 then
+        let idx = out.Length - 1
+        out.[idx] <- if out.[idx] = 48 then 49 else 48
+    String.fromBytes out
+
+let truncateHex (hex: string) (keepBytes: int) : string =
+    let bs = String.toBytes hex
+    let want = keepBytes <<< 1
+    let n = if want < bs.Length then want else bs.Length
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- bs.[i]
+        i <- i + 1
+    String.fromBytes out
+
+let parseLogn (s: string) : int =
+    if s = "9" || s = "512" then 9
+    elif s = "10" || s = "1024" then 10
+    else -1
+
+let isErrorCode (r: Result<unit, CloudEdgeError>) (expectedCode: string) : bool =
+    match r with
+    | Error e -> e.Code = expectedCode
+    | Ok _ -> false
+
+let isAnyError (r: Result<unit, CloudEdgeError>) : bool =
+    match r with
+    | Error _ -> true
+    | Ok _ -> false
+
+let recordCheck (counts: int array) (name: string) (ok: bool) : unit =
+    if ok then
+        counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.ewriteln $"[FAIL] {name}"
+
+let runWithNegatives (logn: int) (profile: string) (pkHex: string) (msgHex: string) (ctxHex: string) (sigHex: string) : int =
+    let counts : int array = Array.zeroCreate 2
+
+    match verifyAnchorHexPresentation logn profile pkHex msgHex ctxHex sigHex with
+    | Ok _ -> recordCheck counts "edge_pos_console_signed" true
+    | Error e ->
+        Console.ewriteln $"[FAIL] edge_pos_console_signed: {e.Code} ({e.Message})"
+        counts.[1] <- counts.[1] + 1
+
+    let badSig = flipFirstHexByte sigHex
+    let badSigOk =
+        match verifyAnchorHexPresentation logn profile pkHex msgHex ctxHex badSig with
+        | Error e -> e.ExitClass = ExitAuthError && (e.Code = "FNDSA_SIGNATURE_INVALID" || e.Code = "FNDSA_MALFORMED_SIGNATURE")
+        | Ok _ -> false
+    recordCheck counts "edge_neg_tampered_sig" badSigOk
+
+    let badMsg = flipLastHexByte msgHex
+    let badMsgOk =
+        match verifyAnchorHexPresentation logn profile pkHex badMsg ctxHex sigHex with
+        | Error e -> e.ExitClass = ExitAuthError && e.Code = "FNDSA_SIGNATURE_INVALID"
+        | Ok _ -> false
+    recordCheck counts "edge_neg_tampered_msg" badMsgOk
+
+    let badPk = flipLastHexByte pkHex
+    let badPkOk =
+        match verifyAnchorHexPresentation logn profile badPk msgHex ctxHex sigHex with
+        | Error e -> e.ExitClass = ExitAuthError && (e.Code = "FNDSA_SIGNATURE_INVALID" || e.Code = "FNDSA_MALFORMED_PUBLIC_KEY")
+        | Ok _ -> false
+    recordCheck counts "edge_neg_tampered_pk" badPkOk
+
+    let truncSig = truncateHex sigHex 128
+    recordCheck counts "edge_neg_truncated_sig" (isErrorCode (verifyAnchorHexPresentation logn profile pkHex msgHex ctxHex truncSig) "FNDSA_MALFORMED_SIGNATURE")
+
+    let otherProfile = if profile = "ipd-v1" || profile = "ipd" then "round3" else "ipd-v1"
+    recordCheck counts "edge_neg_cross_profile" (isAnyError (verifyAnchorHexPresentation logn otherProfile pkHex msgHex ctxHex sigHex))
+
+    recordCheck counts "edge_neg_unknown_profile" (isErrorCode (verifyAnchorHexPresentation logn "unknown-profile" pkHex msgHex ctxHex sigHex) "FNDSA_INVALID_PROFILE")
+
+    recordCheck counts "edge_neg_malformed_hex" (isErrorCode (verifyAnchorHexPresentation logn profile "abc" msgHex ctxHex sigHex) "FNDSA_MALFORMED_HEX")
+
+    Console.writeln $"CLOUDEDGE_FNDSA_TESTS passed={counts.[0]} failed={counts.[1]}"
+    if counts.[1] = 0 then 0 else 1
+
+let main (argv: string array) : int =
+    if argv.Length >= 7 && argv.[0] = "--verify" then
+        let logn = parseLogn argv.[1]
+        match verifyAnchorHexPresentation logn argv.[2] argv.[3] argv.[4] argv.[5] argv.[6] with
+        | Ok _ ->
+            Console.writeln "EDGE_VERIFY_OK"
+            0
+        | Error e ->
+            Console.writeln $"EDGE_VERIFY_ERR:{e.Code}"
+            1
+    elif argv.Length >= 7 && argv.[0] = "--verify-with-negatives" then
+        let logn = parseLogn argv.[1]
+        runWithNegatives logn argv.[2] argv.[3] argv.[4] argv.[5] argv.[6]
+    else
+        let counts : int array = Array.zeroCreate 2
+        recordCheck counts "neg_bad_logn" (isErrorCode (verifyAnchorHexPresentation 8 "ipd-v1" "" "" "" "") "FNDSA_INVALID_LOGN")
+        recordCheck counts "neg_bad_profile" (isErrorCode (verifyAnchorHexPresentation 9 "bad" "" "" "" "") "FNDSA_INVALID_PROFILE")
+        recordCheck counts "neg_odd_hex" (isErrorCode (verifyAnchorHexPresentation 9 "ipd-v1" "0" "" "" "") "FNDSA_MALFORMED_HEX")
+        recordCheck counts "neg_empty_pk" (isErrorCode (verifyAnchorHexPresentation 9 "ipd-v1" "" "00" "" "00") "FNDSA_MALFORMED_PUBLIC_KEY")
+        Console.writeln $"CLOUDEDGE_FNDSA_TESTS passed={counts.[0]} failed={counts.[1]}"
+        if counts.[1] = 0 then 0 else 1

@@ -1,0 +1,99 @@
+///{ Pure-NTU Zone A Edge FN-DSA Trust-Anchor Verifier for Fidelity.CloudEdge (Fidelity.Cryptography #22).
+     Cross-verifies console-minted FN-DSA-512 (logn=9) and FN-DSA-1024 (logn=10) root trust anchors and
+     delegation presentations at the edge using integer-only FnDsaVerifyMcu (NTT mod 12289 + SHAKE256).
+     Zero signing/keygen/DRBG code in the link closure; explicit wire profile separation (CRYPTO-ADL-14);
+     closed CloudEdgeError reporting (zero fallbacks, zero exceptions).
+}///
+module Fidelity.CloudEdge.FnDsaAnchor
+
+open Fidelity.CloudEdge.Contracts
+open Fidelity.Cryptography.Signature.FnDsaVerifyMcu
+
+let decodeHexNibble (b: int) : int =
+    if b >= 48 && b <= 57 then b - 48
+    elif b >= 97 && b <= 102 then b - 87
+    elif b >= 65 && b <= 70 then b - 55
+    else -1
+
+let decodeHexStrict (hex: string) : Result<int array, CloudEdgeError> =
+    let raw = String.toBytes hex
+    let n = raw.Length
+    if (n &&& 1) <> 0 then
+        Error (mkCloudEdgeError ExitUsageError "FNDSA_MALFORMED_HEX" "Hex input has odd length.")
+    else
+        let outLen = n >>> 1
+        let out : int array = Array.zeroCreate outLen
+        let mutable ok = true
+        let mutable i = 0
+        while i < outLen && ok do
+            let hi = decodeHexNibble raw.[i <<< 1]
+            let lo = decodeHexNibble raw.[(i <<< 1) + 1]
+            if hi < 0 || lo < 0 then
+                ok <- false
+            else
+                out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        if ok then Ok out
+        else Error (mkCloudEdgeError ExitUsageError "FNDSA_MALFORMED_HEX" "Hex input contains non-hexadecimal characters.")
+
+let parseWireProfile (name: string) : Result<int, CloudEdgeError> =
+    if name = "ipd" || name = "ipd-v1" || name = "FnDsaIpdV1" then
+        Ok FnDsaVerifyMcu.profileIpdV1
+    elif name = "r3" || name = "round3" || name = "FalconRound3" then
+        Ok FnDsaVerifyMcu.profileRound3
+    else
+        Error (mkCloudEdgeError ExitUsageError "FNDSA_INVALID_PROFILE" "Expected explicit wire profile 'ipd-v1' or 'round3'.")
+
+let verifyAnchorPresentation
+    (logn: int)
+    (profileId: int)
+    (pk: int array)
+    (pkLen: int)
+    (msg: int array)
+    (msgLen: int)
+    (ctx: int array)
+    (ctxLen: int)
+    (sig: int array)
+    (sigLen: int) : Result<unit, CloudEdgeError> =
+    if logn <> 9 && logn <> 10 then
+        Error (mkCloudEdgeError ExitUsageError "FNDSA_INVALID_LOGN" "FN-DSA degree must be logn=9 (512) or logn=10 (1024).")
+    elif profileId <> FnDsaVerifyMcu.profileIpdV1 && profileId <> FnDsaVerifyMcu.profileRound3 then
+        Error (mkCloudEdgeError ExitUsageError "FNDSA_INVALID_PROFILE" "Unsupported FN-DSA wire profile identifier.")
+    else
+        let rc = FnDsaVerifyMcu.verify logn profileId pk pkLen msg msgLen ctx ctxLen sig sigLen
+        if rc = FnDsaVerifyMcu.outcomeValid then
+            Ok ()
+        elif rc = FnDsaVerifyMcu.outcomeSigInvalid then
+            Error (mkCloudEdgeError ExitAuthError "FNDSA_SIGNATURE_INVALID" "FN-DSA anchor signature verification failed.")
+        elif rc = FnDsaVerifyMcu.outcomeMalformedPk then
+            Error (mkCloudEdgeError ExitAuthError "FNDSA_MALFORMED_PUBLIC_KEY" "FN-DSA trust-anchor public key is malformed.")
+        elif rc = FnDsaVerifyMcu.outcomeMalformedSig then
+            Error (mkCloudEdgeError ExitAuthError "FNDSA_MALFORMED_SIGNATURE" "FN-DSA presentation signature is malformed.")
+        elif rc = FnDsaVerifyMcu.outcomeInvalidCtx then
+            Error (mkCloudEdgeError ExitUsageError "FNDSA_INVALID_CONTEXT_LENGTH" "FN-DSA domain separation context exceeds 255 octets.")
+        else
+            Error (mkCloudEdgeError ExitAuthError "FNDSA_VERIFY_REJECTED" "FN-DSA anchor verification rejected presentation.")
+
+let verifyAnchorHexPresentation
+    (logn: int)
+    (profileName: string)
+    (pkHex: string)
+    (msgHex: string)
+    (ctxHex: string)
+    (sigHex: string) : Result<unit, CloudEdgeError> =
+    match parseWireProfile profileName with
+    | Error e -> Error e
+    | Ok profileId ->
+        match decodeHexStrict pkHex with
+        | Error e -> Error e
+        | Ok pk ->
+            match decodeHexStrict msgHex with
+            | Error e -> Error e
+            | Ok msg ->
+                match decodeHexStrict ctxHex with
+                | Error e -> Error e
+                | Ok ctx ->
+                    match decodeHexStrict sigHex with
+                    | Error e -> Error e
+                    | Ok sigBytes ->
+                        verifyAnchorPresentation logn profileId pk pk.Length msg msg.Length ctx ctx.Length sigBytes sigBytes.Length
