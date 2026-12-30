@@ -1,0 +1,31 @@
+# Pure-NTU Clef Discriminating Control Test Suite for CloudEdge #1.
+# Exercises real compiled cloudflare.opcat + real loopback TLS 1.3 server over Platform.Http.Linux.
+
+[package]
+name = "CloudEdge.Tests"
+version = "0.1.0"
+description = "Discriminating positive, exact-reason negative, and loopback TLS fault-injection controls for CloudEdge Layer 0-1."
+
+[compilation]
+target = "executable"
+
+[platform]
+os = "linux"
+arch = "x86_64"
+word_size = 64
+
+[dependencies]
+CloudEdge.Contracts = { path = "./CloudEdge.Contracts.fidproj" }
+CloudEdge.Management = { path = "./CloudEdge.Management.fidproj" }
+Data = { path = "../../Data/clef/Data.fidproj" }
+Farscape.OpenApi = { path = "../../Farscape/clef/Farscape.OpenApi.fidproj" }
+Platform.Http.Protocol = { path = "../../Platform/Protocols/Http/Platform.Http.Protocol.fidproj" }
+Platform.Http.Linux = { path = "../../Platform/Environments/Linux/x86_64/Http/Platform.Http.Linux.fidproj" }
+Cryptography.Hash = { path = "../../Cryptography/src/Hash/Cryptography.Hash.fidproj" }
+
+[build]
+output = "CloudEdge.Tests"
+output_kind = "executable"
+sources = [
+    "CloudEdge.Tests.clef"
+]

@@ -1,16 +1,16 @@
 ///{ Random-access pread(2) (<5 ms end-to-end cold open) validated BAREWire `.opcat` catalog loader,
      streaming SHA-256 + structural integrity verifier, Okapi BM25 (`k1=1.2, b=0.75`) ranked search,
-     and fail-closed operation/parameter/schema introspection for Fidelity.CloudEdge Layer 1.
+     and fail-closed operation/parameter/schema introspection for CloudEdge Layer 1.
      Zero Console output, zero exceptions, zero fallbacks.
 }///
-module Fidelity.CloudEdge.Catalog
+module CloudEdge.Catalog
 
-open Fidelity.Data.SpanScanner
+open Data.SpanScanner
 open Farscape.OpenApi.Types
 open Farscape.OpenApi.Emit
-open Fidelity.CloudEdge.Contracts
-open Fidelity.CloudEdge.PosixSys
-open Fidelity.CloudEdge.Creds
+open CloudEdge.Contracts
+open CloudEdge.PosixSys
+open CloudEdge.Creds
 open Cloudflare.Ops
 
 /// Catalog backing store: either a random-access pread(2) open file descriptor (<5 ms cold open)

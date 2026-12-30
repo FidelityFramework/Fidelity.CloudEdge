@@ -1,10 +1,10 @@
 [library]
-module = "Fidelity.CloudEdge.PosixSys"
+module = "CloudEdge.PosixSys"
 name = "c"
 target = "x86_64-unknown-linux-gnu"
 # Minimal non-variadic POSIX.1-2008 Linux x86_64 environment, stat/fstat/lstat (0600 cred guard),
 # random-access byte-bounded file I/O (fopen/fileno/fstat/pread/fclose), clock_gettime, and nanosleep
-# overlay for Fidelity.CloudEdge Layer 0-1 (Fidelity.CloudEdge #1).
+# overlay for CloudEdge Layer 0-1 (CloudEdge #1).
 # Zero variadic functions (open/fcntl excluded fail-closed per Farscape #68);
 # zero multi-element fread (__size * __n) surface; zero hand-written C shims.
 defines = ["_POSIX_C_SOURCE=200809L"]

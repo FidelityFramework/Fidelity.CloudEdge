@@ -1,12 +1,12 @@
-# Contributing to Fidelity.CloudEdge
+# Contributing to CloudEdge
 
-`Fidelity.CloudEdge` is a pure-NTU Clef library (Layer 0–1 Cloudflare Management core). All legacy F#/.NET/Fable/Hawaii/Glutinum bindings have been retired and pruned.
+`CloudEdge` is a pure-NTU Clef library (Layer 0–1 Cloudflare Management core). All legacy F#/.NET/Fable/Hawaii/Glutinum bindings have been retired and pruned.
 
 ## Prerequisites
 
 - Native self-hosted `clef` compiler (`0.5.0-selfhost` or newer)
 - `Farscape` CLI (for regenerating `clef/Generated/PosixSys.clef` from `clef/posix_sys.farscape.toml` or `clef/Generated/Cloudflare.Ops.clef` from a pinned OpenAPI manifest)
-- Sibling Fidelity Framework primary checkouts (`Fidelity.Data`, `Farscape`, `Fidelity.Platform`, `Fidelity.Cryptography`) on `main`
+- Sibling Fidelity Framework primary checkouts (`Data`, `Farscape`, `Platform`, `Cryptography`) on `main`
 
 ## Repository Rules
 
@@ -20,10 +20,10 @@
 Run builds and tests under a Bozzetto lease on the primary checkout:
 
 ```bash
-clef build clef/Fidelity.CloudEdge.Contracts.fidproj
-clef build clef/Fidelity.CloudEdge.Management.fidproj
-clef build clef/Fidelity.CloudEdge.Tests.fidproj
-python3 clef/loopback_tls_harness.py clef/build/Fidelity.CloudEdge.Tests <path-to-cloudflare.opcat>
+clef build clef/CloudEdge.Contracts.fidproj
+clef build clef/CloudEdge.Management.fidproj
+clef build clef/CloudEdge.Tests.fidproj
+python3 clef/loopback_tls_harness.py clef/build/CloudEdge.Tests <path-to-cloudflare.opcat>
 ```
 
 ## Governance

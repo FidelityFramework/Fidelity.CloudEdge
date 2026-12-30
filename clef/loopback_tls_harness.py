@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Hermetic Loopback TLS 1.3 Fault Server & Test Runner for Fidelity.CloudEdge #1 (Cycle 2).
+"""Hermetic Loopback TLS 1.3 Fault Server & Test Runner for CloudEdge #1 (Cycle 2).
 
 Generates an ephemeral self-signed CA + localhost leaf certificate via OpenSSL,
 prepares 0600 / 0644 / 01600 (sticky) / symlink credential fixtures plus a
 hermetic $HOME/.config/clef-cloud/credentials file and a payload-tampered .opcat
 copy (unchanged header, flipped body byte), starts a local HTTPS server, runs
-Fidelity.CloudEdge.Tests (plus Tier 2 CLOUDFLARE_API_TOKEN env verification),
+CloudEdge.Tests (plus Tier 2 CLOUDFLARE_API_TOKEN env verification),
 and verifies server-side request count invariants.
 """
 
@@ -251,7 +251,7 @@ def generate_ephemeral_certs(tmpdir: str):
 
 def main():
     if len(sys.argv) < 3:
-        print("Usage: loopback_tls_harness.py <Fidelity.CloudEdge.Tests binary> <cloudflare.opcat>", file=sys.stderr)
+        print("Usage: loopback_tls_harness.py <CloudEdge.Tests binary> <cloudflare.opcat>", file=sys.stderr)
         sys.exit(2)
 
     test_bin = sys.argv[1]

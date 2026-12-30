@@ -1,14 +1,14 @@
 ///{ Pure-NTU Clef HMAC-SHA256, AWS SigV4 request signing for Cloudflare R2 S3-compatible routes,
-     and single-part R2 ETag MD5 helper (over Fidelity.Cryptography.Hash.Md5).
+     and single-part R2 ETag MD5 helper (over Cryptography.Hash.Md5).
      Zero OS/FFI/Console dependencies.
 }///
-module Fidelity.CloudEdge.SigV4
+module CloudEdge.SigV4
 
-open Fidelity.Data.SpanScanner
+open Data.SpanScanner
 open Farscape.OpenApi.Types
-open Fidelity.Cryptography.Hash.Md5
-open Fidelity.Platform.Http.Types
-open Fidelity.CloudEdge.Contracts
+open Cryptography.Hash.Md5
+open Platform.Http.Types
+open CloudEdge.Contracts
 
 let literal HMAC_BLOCK_BYTES = 64
 

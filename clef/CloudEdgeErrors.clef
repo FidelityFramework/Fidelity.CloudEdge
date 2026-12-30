@@ -1,10 +1,10 @@
 ///{ Authoritative closed error/exit-class contract, typed event stream, closed auth realms,
-     pre-wire realm validator, and secret redaction for Fidelity.CloudEdge (Fidelity.CloudEdge #1).
+     pre-wire realm validator, and secret redaction for CloudEdge (CloudEdge #1).
      Pure Zone A: zero OS/FFI/Console dependencies, zero exceptions, zero fallbacks.
 }///
-module Fidelity.CloudEdge.Contracts
+module CloudEdge.Contracts
 
-open Fidelity.Data.SpanScanner
+open Data.SpanScanner
 open Farscape.OpenApi.Types
 
 // -------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-///{ Retry engine for Fidelity.CloudEdge Layer 0 (Fidelity.CloudEdge #1 AC 2):
+///{ Retry engine for CloudEdge Layer 0 (CloudEdge #1 AC 2):
      - HTTP 429: honors `Retry-After` (delta-seconds OR RFC 9110 HTTP-date) + jittered exponential
        backoff (cap 30 s, max 5 attempts -> EXIT_RATE_LIMITED = 5).
      - HTTP 502 / 503 / 504 / PeerReset / DeadlineExceeded: retried STRICTLY for idempotent methods
@@ -6,12 +6,12 @@
        NEVER for non-idempotent POST (such as D1 `/query`) or PATCH.
      - Zero direct Console output; emits redacted `EvDiagnostic` events.
 }///
-module Fidelity.CloudEdge.Retry
+module CloudEdge.Retry
 
-open Fidelity.Data.SpanScanner
-open Fidelity.Platform.Http.Types
-open Fidelity.Platform.Http.Codec
-open Fidelity.CloudEdge.Contracts
+open Data.SpanScanner
+open Platform.Http.Types
+open Platform.Http.Codec
+open CloudEdge.Contracts
 
 let literal RETRY_MAX_ATTEMPTS   = 5
 let literal RETRY_BASE_DELAY_MS  = 500

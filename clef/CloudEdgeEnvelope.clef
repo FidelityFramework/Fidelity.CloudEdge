@@ -1,17 +1,17 @@
 ///{ Fail-closed Cloudflare `api-response-common` (`ENV_CLOUDFLARE`) envelope classifier and
-     `result_info` parser (Fidelity.CloudEdge #1 AC 2).
+     `result_info` parser (CloudEdge #1 AC 2).
      - HTTP 2xx with `{"success":false}`, missing `success`, non-boolean `success`, or malformed JSON
        ALWAYS fails closed as EXIT_API_ERROR (1) — never silent OK!
      - Extracts `result_info` (`page`, `per_page`, `total_pages`, `count`, `total_count`, `cursor` / `next_page_token`).
      - Zero OS/FFI/Console dependencies.
 }///
-module Fidelity.CloudEdge.Envelope
+module CloudEdge.Envelope
 
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Json
+open Data.SpanScanner
+open Data.Json
 open Farscape.OpenApi.Types
-open Fidelity.Platform.Http.Types
-open Fidelity.CloudEdge.Contracts
+open Platform.Http.Types
+open CloudEdge.Contracts
 
 type ClassifiedResponse = {
     HttpStatus: int

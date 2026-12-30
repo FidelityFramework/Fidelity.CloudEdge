@@ -1,0 +1,25 @@
+# Pure-NTU Zone A Edge FN-DSA Trust-Anchor Verifier for CloudEdge (Cryptography #22).
+# Verify-only integer NTT + SHAKE256 closure (CRYPTO-ADL-08, CRYPTO-ADL-11, CRYPTO-ADL-14, CRYPTO-ADL-15).
+# Zero signing/keygen/DRBG code linked; zero OS/FFI/Console dependencies.
+
+[package]
+name = "CloudEdge.FnDsaAnchor"
+version = "0.1.0"
+description = "Verify-only edge FN-DSA-512 / FN-DSA-1024 trust-anchor chain verifier for CloudEdge Workers and edge publication gates."
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+CloudEdge.Contracts = { path = "./CloudEdge.Contracts.fidproj" }
+Cryptography.Signature.FnDsaVerify = { path = "../../Cryptography/src/Signature/Cryptography.Signature.FnDsaVerify.fidproj" }
+
+[build]
+output = "fidelity_cloudedge_fndsa_anchor"
+output_kind = "library"
+sources = [
+    "CloudEdgeFnDsaAnchor.clef"
+]

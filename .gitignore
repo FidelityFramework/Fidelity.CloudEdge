@@ -1,4 +1,4 @@
-# Pure-Clef Fidelity.CloudEdge ignore rules
+# Pure-Clef CloudEdge ignore rules
 .clef/
 build/
 **/build/

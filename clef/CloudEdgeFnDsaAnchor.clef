@@ -1,13 +1,13 @@
-///{ Pure-NTU Zone A Edge FN-DSA Trust-Anchor Verifier for Fidelity.CloudEdge (Fidelity.Cryptography #22).
+///{ Pure-NTU Zone A Edge FN-DSA Trust-Anchor Verifier for CloudEdge (Cryptography #22).
      Cross-verifies console-minted FN-DSA-512 (logn=9) and FN-DSA-1024 (logn=10) root trust anchors and
      delegation presentations at the edge using integer-only FnDsaVerifyMcu (NTT mod 12289 + SHAKE256).
      Zero signing/keygen/DRBG code in the link closure; explicit wire profile separation (CRYPTO-ADL-14);
      closed CloudEdgeError reporting (zero fallbacks, zero exceptions).
 }///
-module Fidelity.CloudEdge.FnDsaAnchor
+module CloudEdge.FnDsaAnchor
 
-open Fidelity.CloudEdge.Contracts
-open Fidelity.Cryptography.Signature.FnDsaVerifyMcu
+open CloudEdge.Contracts
+open Cryptography.Signature.FnDsaVerifyMcu
 
 let decodeHexNibble (b: int) : int =
     if b >= 48 && b <= 57 then b - 48

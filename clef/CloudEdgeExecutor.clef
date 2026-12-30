@@ -2,22 +2,22 @@
      pre-wire realm, endpoint destination & `x-forge-require-confirmation` guards, all-event secret
      redaction (raw + percent-encoded + `--body`/`--set` x-sensitive fields), and `Page`/`Cursor`
      pagination with initial-page honor, `MaxItems` cap, empty-page, `total_pages`, stalled-page,
-     and repeated-cursor fail-closed guards (Fidelity.CloudEdge #1 AC 3).
+     and repeated-cursor fail-closed guards (CloudEdge #1 AC 3).
      Zero Console output, zero exceptions, zero fallbacks.
 }///
-module Fidelity.CloudEdge.Executor
+module CloudEdge.Executor
 
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Json
+open Data.SpanScanner
+open Data.Json
 open Farscape.OpenApi.Types
 open Farscape.OpenApi.Emit
-open Fidelity.Platform.Http.Types
-open Fidelity.Platform.Http.Codec
-open Fidelity.CloudEdge.Contracts
-open Fidelity.CloudEdge.SigV4
-open Fidelity.CloudEdge.Envelope
-open Fidelity.CloudEdge.Retry
-open Fidelity.CloudEdge.Catalog
+open Platform.Http.Types
+open Platform.Http.Codec
+open CloudEdge.Contracts
+open CloudEdge.SigV4
+open CloudEdge.Envelope
+open CloudEdge.Retry
+open CloudEdge.Catalog
 
 let literal MAX_PAGINATION_PAGES = 10000
 

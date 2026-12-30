@@ -1,12 +1,12 @@
 ///{ POSIX environment, monotonic/realtime clocks, nanosleep, binary file I/O, and
-     symlink-proof TOCTOU-free 0600 credentials loader for Fidelity.CloudEdge Layer 0.
+     symlink-proof TOCTOU-free 0600 credentials loader for CloudEdge Layer 0.
      Uses Farscape-generated PosixSys (zero hand-written C shims, zero Console output).
 }///
-module Fidelity.CloudEdge.Creds
+module CloudEdge.Creds
 
-open Fidelity.Data.SpanScanner
-open Fidelity.CloudEdge.Contracts
-open Fidelity.CloudEdge.PosixSys
+open Data.SpanScanner
+open CloudEdge.Contracts
+open CloudEdge.PosixSys
 
 // Linux x86_64 struct stat ABI constants (verified against glibc sys/stat.h)
 let literal STAT_BUF_BYTES    = 144
@@ -314,7 +314,7 @@ let defaultCredentialsFilePath () : Result<string, CloudEdgeError> =
     | Some home when home.Length > 0 -> Ok (home + "/.config/clef-cloud/credentials")
     | _ -> Error (mkCloudEdgeError ExitAuthError "HOME_UNSET" "HOME environment variable is unset; cannot locate ~/.config/clef-cloud/credentials")
 
-/// Authoritative credential loader precedence (Fidelity.CloudEdge #1 AC 2):
+/// Authoritative credential loader precedence (CloudEdge #1 AC 2):
 ///   1. `--token-env <VAR>` (if explicitly specified: fail closed if unset/empty — never silently fall back!)
 ///   2. `CLOUDFLARE_API_TOKEN` environment variable
 ///   3. `~/.config/clef-cloud/credentials` (or explicit `credFileOverride`) — strictly enforced regular file mode 0600.

@@ -1,4 +1,4 @@
-///{ Discriminating control test suite for Fidelity.CloudEdge #1 (Cycle 2 — zero gaps):
+///{ Discriminating control test suite for CloudEdge #1 (Cycle 2 — zero gaps):
      - Positive controls:
        * True end-to-end <5 ms cold open of 11.5 MiB cloudflare.opcat from disk via pread(2)
        * Streaming OPCAT_SHA256 verification + tampered-payload rejection (unchanged header, flipped body byte)
@@ -23,20 +23,20 @@
        * HTTP 429 with `Retry-After: 1` retries & succeeds; persistent 429 exhausts 5 attempts -> EXIT_RATE_LIMITED (5)
        * HTTP 503 on idempotent GET retries & succeeds; HTTP 503 on D1 `/query` POST NEVER retries EVEN when `AllowIdempotentPost=true`!
 }///
-module Fidelity.CloudEdge.Tests
+module CloudEdge.Tests
 
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Json
+open Data.SpanScanner
+open Data.Json
 open Farscape.OpenApi.Types
-open Fidelity.Platform.Http.Types
-open Fidelity.Platform.Http.Linux.HttpTransport
-open Fidelity.CloudEdge.Contracts
-open Fidelity.CloudEdge.Creds
-open Fidelity.CloudEdge.SigV4
-open Fidelity.CloudEdge.Envelope
-open Fidelity.CloudEdge.Retry
-open Fidelity.CloudEdge.Catalog
-open Fidelity.CloudEdge.Executor
+open Platform.Http.Types
+open Platform.Http.Linux.HttpTransport
+open CloudEdge.Contracts
+open CloudEdge.Creds
+open CloudEdge.SigV4
+open CloudEdge.Envelope
+open CloudEdge.Retry
+open CloudEdge.Catalog
+open CloudEdge.Executor
 open Cloudflare.Ops
 
 let strContains (hay: string) (needle: string) : bool =
@@ -133,7 +133,7 @@ let main (argv: string array) : int =
             Console.ewriteln $"FAIL creds_loader_tier2_cf_api_token: {e.Code} {e.Message}"
             1
     elif opcatPath.Length = 0 || caPath.Length = 0 || baseUrl.Length = 0 then
-        Console.ewriteln "Usage: Fidelity.CloudEdge.Tests --opcat <cloudflare.opcat> --tampered-opcat <bad.opcat> --ca <ca.pem> --base-url <https://localhost:PORT/client/v4> --cred-good <0600> --cred-bad <0644> --cred-sticky <01600> --cred-sym <symlink>"
+        Console.ewriteln "Usage: CloudEdge.Tests --opcat <cloudflare.opcat> --tampered-opcat <bad.opcat> --ca <ca.pem> --base-url <https://localhost:PORT/client/v4> --cred-good <0600> --cred-bad <0644> --cred-sticky <01600> --cred-sym <symlink>"
         2
     else
         let mutable passed = 0

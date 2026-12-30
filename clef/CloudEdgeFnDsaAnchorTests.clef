@@ -1,12 +1,12 @@
-///{ Pure-NTU Clef Edge FN-DSA Verifier CLI & Discriminating Control Suite (Fidelity.Cryptography #22).
+///{ Pure-NTU Clef Edge FN-DSA Verifier CLI & Discriminating Control Suite (Cryptography #22).
      Verify-only edge executable: accepts live console-minted FN-DSA trust anchors and presentations
      via --verify or --verify-with-negatives and runs fail-closed discriminating controls.
 }///
-module Fidelity.CloudEdge.FnDsaAnchorTests
+module CloudEdge.FnDsaAnchorTests
 
-open Fidelity.CloudEdge.Contracts
-open Fidelity.CloudEdge.FnDsaAnchor
-open Fidelity.Cryptography.Signature.FnDsaVerifyMcu
+open CloudEdge.Contracts
+open CloudEdge.FnDsaAnchor
+open Cryptography.Signature.FnDsaVerifyMcu
 
 let flipFirstHexByte (hex: string) : string =
     let bs = String.toBytes hex

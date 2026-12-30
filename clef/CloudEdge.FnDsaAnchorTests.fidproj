@@ -1,0 +1,27 @@
+# Pure-NTU Clef Edge FN-DSA Verifier CLI & Discriminating Control Suite (Cryptography #22).
+# Verify-only edge executable: links ONLY CloudEdge.Contracts + FnDsaVerifyMcu (zero signing code).
+
+[package]
+name = "CloudEdge.FnDsaAnchorTests"
+version = "0.1.0"
+description = "Edge FN-DSA trust-anchor verifier CLI and discriminating controls for CloudEdge."
+
+[compilation]
+target = "executable"
+
+[platform]
+os = "linux"
+arch = "x86_64"
+word_size = 64
+
+[dependencies]
+CloudEdge.Contracts = { path = "./CloudEdge.Contracts.fidproj" }
+CloudEdge.FnDsaAnchor = { path = "./CloudEdge.FnDsaAnchor.fidproj" }
+Cryptography.Signature.FnDsaVerify = { path = "../../Cryptography/src/Signature/Cryptography.Signature.FnDsaVerify.fidproj" }
+
+[build]
+output = "CloudEdge.FnDsaAnchorTests"
+output_kind = "executable"
+sources = [
+    "CloudEdgeFnDsaAnchorTests.clef"
+]
