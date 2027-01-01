@@ -19,7 +19,7 @@ word_size = 64
 [dependencies]
 CloudEdge.Contracts = { path = "./CloudEdge.Contracts.fidproj" }
 Data = { path = "../../Data/clef/Data.fidproj" }
-Farscape.OpenApi = { path = "../../Farscape/clef/Farscape.OpenApi.fidproj" }
+Farscape.OpenApi = { path = "../../Farscape/src/Farscape.OpenApi.fidproj" }
 Platform.Http.Protocol = { path = "../../Platform/Protocols/Http/Platform.Http.Protocol.fidproj" }
 Platform.Http.Linux = { path = "../../Platform/Environments/Linux/x86_64/Http/Platform.Http.Linux.fidproj" }
 Cryptography.Hash = { path = "../../Cryptography/src/Hash/Cryptography.Hash.fidproj" }

@@ -14,7 +14,7 @@ word_size = 64
 
 [dependencies]
 Data = { path = "../../Data/clef/Data.fidproj" }
-Farscape.OpenApi = { path = "../../Farscape/clef/Farscape.OpenApi.fidproj" }
+Farscape.OpenApi = { path = "../../Farscape/src/Farscape.OpenApi.fidproj" }
 
 [build]
 output = "fidelity_cloudedge_contracts"
